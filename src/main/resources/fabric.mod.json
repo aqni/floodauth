@@ -1,0 +1,38 @@
+{
+	"schemaVersion": 1,
+	"id": "floodauth",
+	"version": "${version}",
+	"name": "FloodAuth",
+	"description": "This is an example description! Tell everyone what your mod is about!",
+	"authors": [
+		"Me!"
+	],
+	"contact": {
+		"homepage": "https://fabricmc.net/",
+		"sources": "https://github.com/FabricMC/fabric-example-mod"
+	},
+	"license": "CC0-1.0",
+	"icon": "assets/floodauth/icon.png",
+	"environment": "*",
+	"entrypoints": {
+		"main": [
+			"io.github.aqni.floodauth.FloodAuth"
+		],
+		"client": [
+			"io.github.aqni.floodauth.client.FloodAuthClient"
+		]
+	},
+	"mixins": [
+		"floodauth.mixins.json",
+		{
+			"config": "floodauth.client.mixins.json",
+			"environment": "client"
+		}
+	],
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.3",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}
