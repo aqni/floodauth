@@ -1,5 +1,7 @@
 # FloodAuth
 
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/aqni/floodauth)
+
 A server-side Fabric mod for Java session authentication and Xbox sign-in through the same Minecraft server address. No client mod is required.
 
 ## Installation
