@@ -101,15 +101,20 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
               LoginObservations.JAVA)) {
         server.getPlayerList().getWhiteList().add(new UserWhiteListEntry(new NameAndId(profile)));
       }
-      try {
-        var control = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        control.createContext("/", exchange -> handle(server, tickets, exchange));
-        control.start();
-        ServerLifecycleEvents.SERVER_STOPPED.register(s -> control.stop(0));
-        Files.writeString(Path.of(portFile), Integer.toString(control.getAddress().getPort()));
-      } catch (java.io.IOException error) {
-        throw new java.io.UncheckedIOException(error);
-      }
+      // Control requests submit work to the server. Advertise the port once it drains that queue.
+      server.schedule(
+          server.wrapRunnable(() -> {
+            try {
+              var control = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+              control.createContext("/", exchange -> handle(server, tickets, exchange));
+              control.start();
+              ServerLifecycleEvents.SERVER_STOPPED.register(s -> control.stop(0));
+              Files.writeString(
+                  Path.of(portFile), Integer.toString(control.getAddress().getPort()));
+            } catch (java.io.IOException error) {
+              throw new java.io.UncheckedIOException(error);
+            }
+          }));
     });
   }
 
