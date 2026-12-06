@@ -17,6 +17,8 @@ import net.minecraft.world.level.storage.LevelStorageSource;
 import org.apache.commons.io.FileUtils;
 
 public final class FloodgateProfileGameTest {
+  public static final ScopedValue<Ticker> CACHE_CLOCK = ScopedValue.newInstance();
+
   private static final ProfileResolution.Resolved ORIGINAL =
       new ProfileResolution.Resolved(LinkApiFixture.FALLBACK);
   private static final ProfileResolution.Resolved UPDATED =
@@ -41,14 +43,15 @@ public final class FloodgateProfileGameTest {
     var directory = Files.createTempDirectory("floodauth-profile-test-");
     try (var storage = LevelStorageSource.createDefault(directory).createAccess("world");
         var server =
-            GameTestServer.create(
-                Thread.currentThread(),
-                storage,
-                ServerPacksSource.createPackRepository(storage),
-                Optional.empty(),
-                false,
-                1)) {
-      FloodgateProfiles.of(server, clock);
+            ScopedValue.where(CACHE_CLOCK, clock)
+                .call(() ->
+                    GameTestServer.create(
+                        Thread.currentThread(),
+                        storage,
+                        ServerPacksSource.createPackRepository(storage),
+                        Optional.empty(),
+                        false,
+                        1))) {
       LinkApiFixture.withLocalApis(links -> {
         Supplier<ProfileResolution> lookup =
             () -> FloodgateProfiles.of(server).get("CacheProbe", xuid);
