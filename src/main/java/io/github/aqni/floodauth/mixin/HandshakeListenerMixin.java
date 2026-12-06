@@ -1,26 +1,25 @@
 package io.github.aqni.floodauth.mixin;
 
-import module java.base;
-
-import io.github.aqni.floodauth.protocol.ConnectionContext;
-import net.minecraft.network.Connection;
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
+import io.github.aqni.floodauth.protocol.LoginFlow;
+import net.minecraft.network.protocol.common.ClientboundTransferPacket;
 import net.minecraft.network.protocol.handshake.ClientIntentionPacket;
 import net.minecraft.server.network.ServerHandshakePacketListenerImpl;
-import org.spongepowered.asm.mixin.Final;
+import net.minecraft.server.network.ServerLoginPacketListenerImpl;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(ServerHandshakePacketListenerImpl.class)
 abstract class HandshakeListenerMixin {
-  @Shadow @Final private Connection connection;
-
-  @Inject(method = "beginLogin", at = @At("HEAD"))
-  private void floodauth$destination(
-      ClientIntentionPacket packet, boolean transferred, CallbackInfo ci) {
-    ConnectionContext.of(connection).destination =
-        InetSocketAddress.createUnresolved(packet.hostName(), packet.port());
+  @ModifyExpressionValue(
+      method = "beginLogin",
+      at =
+          @At(value = "NEW", target = "net/minecraft/server/network/ServerLoginPacketListenerImpl"))
+  private ServerLoginPacketListenerImpl floodauth$destination(
+      ServerLoginPacketListenerImpl login, ClientIntentionPacket packet, boolean transferred) {
+    var flow = LoginFlow.get(login);
+    if (flow != null)
+      flow.setTransferDestination(new ClientboundTransferPacket(packet.hostName(), packet.port()));
+    return login;
   }
 }

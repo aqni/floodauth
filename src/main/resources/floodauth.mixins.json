@@ -5,8 +5,6 @@
 	"mixins": [
 		"HandshakeListenerMixin",
 		"ConfigurationListenerMixin",
-		"ConnectionMixin",
-		"AuthorizationMixin",
 		"LoginListenerMixin",
 		"LoginAuthenticatorMixin",
 		"FloodgateAccess",

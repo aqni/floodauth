@@ -3,8 +3,8 @@ package io.github.aqni.floodauth.gametest;
 import static io.github.aqni.floodauth.gametest.LoginObservations.check;
 
 import io.github.aqni.floodauth.protocol.AuthorizationTask;
-import io.github.aqni.floodauth.protocol.ConnectionContext;
 import io.github.aqni.floodauth.protocol.LoginFlow;
+import io.github.aqni.floodauth.protocol.LoginMethod;
 import java.lang.ref.WeakReference;
 import java.util.List;
 import java.util.Objects;
@@ -145,9 +145,10 @@ final class ServerLoginProbe {
     try {
       var flow = LoginFlow.get(login);
       if (flow == null) return "Native";
-      if (ConnectionContext.method(login) == ConnectionContext.Method.AUTHORIZATION)
-        return "Authorizing";
-      return field(flow, "state").getClass().getSimpleName().equals("ResolvingIdentity")
+      var method = LoginMethod.of(login);
+      if (method == LoginMethod.AUTHORIZATION) return "Authorizing";
+      return method == LoginMethod.RESTORE
+              && field(flow, "state").getClass().getSimpleName().equals("ProfileLookup")
           ? "RESOLVING"
           : "Native";
 

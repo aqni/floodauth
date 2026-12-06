@@ -8,10 +8,10 @@ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.authlib.GameProfile;
 import io.github.aqni.floodauth.FloodAuthMod;
-import io.github.aqni.floodauth.protocol.ConnectionContext;
 import io.github.aqni.floodauth.protocol.LoginAccess;
 import io.github.aqni.floodauth.protocol.LoginCookies;
 import io.github.aqni.floodauth.protocol.LoginFlow;
+import io.github.aqni.floodauth.protocol.LoginMethod;
 import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.PacketUtils;
 import net.minecraft.network.protocol.cookie.ServerboundCookieResponsePacket;
@@ -41,14 +41,23 @@ abstract class LoginListenerMixin implements LoginAccess {
 
   @Unique private volatile LoginFlow floodauth$flow;
 
+  // The authenticator can finish after this listener has released its flow.
+  @Unique private volatile LoginMethod floodauth$method;
+
   @Override
   public LoginFlow floodauth$flow() {
     return floodauth$flow;
   }
 
   @Override
-  public ConnectionContext.Method floodauth$method() {
-    return ConnectionContext.of(connection).method;
+  public LoginMethod floodauth$method() {
+    return floodauth$method;
+  }
+
+  @Override
+  public void floodauth$resumeHello(ServerboundHelloPacket hello, LoginMethod method) {
+    floodauth$method = method;
+    ((ServerLoginPacketListenerImpl) (Object) this).handleHello(hello);
   }
 
   @Inject(method = "<init>", at = @At("RETURN"))
@@ -139,13 +148,13 @@ abstract class LoginListenerMixin implements LoginAccess {
       index = 3)
   private boolean floodauth$selectAuthentication(boolean original) {
     var method = floodauth$method();
-    return method == null ? original : method == ConnectionContext.Method.MOJANG;
+    return method == null ? original : method == LoginMethod.MOJANG;
   }
 
   @Override
   @Unique
   public void floodauth$acceptProfile(GameProfile profile) {
-    if (floodauth$method() == ConnectionContext.Method.AUTHORIZATION) {
+    if (floodauth$method() == LoginMethod.AUTHORIZATION) {
       authenticatedProfile = profile;
       // C1 never enters VERIFYING. Compression is optional and left disabled here.
       floodauth$finishLogin(profile);

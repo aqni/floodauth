@@ -8,8 +8,8 @@ import com.mojang.authlib.GameProfile;
 import com.mojang.authlib.minecraft.SessionService;
 import com.mojang.authlib.services.ProfileResult;
 import io.github.aqni.floodauth.profile.ProfileResolution;
-import io.github.aqni.floodauth.protocol.ConnectionContext;
 import io.github.aqni.floodauth.protocol.LoginFlow;
+import io.github.aqni.floodauth.protocol.LoginMethod;
 import java.net.InetAddress;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
@@ -39,7 +39,7 @@ abstract class LoginAuthenticatorMixin {
       InetAddress address,
       Operation<ProfileResult> original,
       @Cancellable CallbackInfo ci) {
-    if (!ConnectionContext.customAuthentication(this$0))
+    if (!LoginMethod.customAuthentication(this$0))
       return original.call(sessions, name, digest, address);
     var authentication = LoginFlow.get(this$0);
     if (authentication == null) throw new CancellationException("Connection closed");
@@ -63,7 +63,7 @@ abstract class LoginAuthenticatorMixin {
                   "Lnet/minecraft/server/network/ServerLoginPacketListenerImpl;startClientVerification(Lcom/mojang/authlib/GameProfile;)V"))
   private void floodauth$handoff(
       ServerLoginPacketListenerImpl listener, GameProfile profile, Operation<Void> original) {
-    if (!ConnectionContext.customAuthentication(listener)) {
+    if (!LoginMethod.customAuthentication(listener)) {
       original.call(listener, profile);
       return;
     }
@@ -73,7 +73,7 @@ abstract class LoginAuthenticatorMixin {
 
   @WrapMethod(method = "run")
   private void floodauth$authenticationFailure(Operation<Void> original) {
-    if (!ConnectionContext.customAuthentication(this$0)) {
+    if (!LoginMethod.customAuthentication(this$0)) {
       original.call();
       return;
     }

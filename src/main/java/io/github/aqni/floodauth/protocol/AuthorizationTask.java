@@ -38,6 +38,7 @@ public final class AuthorizationTask implements ConfigurationTask {
   private final ServerConfigurationPacketListenerImpl listener;
   private final FutureTask<XboxAuthorization.Issued> authorization;
   private final LoginTicket tickets;
+  private final ClientboundTransferPacket transfer;
   private State state = new Authorizing(afterSeconds(10), "Connection timed out");
 
   AuthorizationTask(
@@ -45,11 +46,13 @@ public final class AuthorizationTask implements ConfigurationTask {
       Connection connection,
       ServerConfigurationPacketListenerImpl listener,
       XboxAuthorization authorizations,
-      LoginTicket tickets) {
+      LoginTicket tickets,
+      ClientboundTransferPacket transfer) {
     this.server = server;
     this.listener = listener;
     this.connection = connection;
     this.tickets = tickets;
+    this.transfer = transfer;
     authorization =
         new FutureTask<>(
             () -> authorizations.authorize(prompt -> server.execute(() -> showPrompt(prompt))));
@@ -128,13 +131,12 @@ public final class AuthorizationTask implements ConfigurationTask {
   }
 
   private void handoff(byte[] credential) {
-    var address = Objects.requireNonNull(ConnectionContext.of(connection).destination);
     state = new Transferring(afterSeconds(5));
     listener.send(
         new ClientboundStoreCookiePacket(LoginCookies.METHOD, LoginCookies.restoreMarker()));
     listener.send(new ClientboundStoreCookiePacket(LoginCookies.TICKET, credential));
     listener.send(
-        new ClientboundTransferPacket(address.getHostString(), address.getPort()),
+        transfer,
         future -> {
           if (!future.isSuccess())
             server.execute(() -> {
@@ -156,7 +158,6 @@ public final class AuthorizationTask implements ConfigurationTask {
   }
 
   private void reject(String reason) {
-    state = Closed.INSTANCE;
     close();
     listener.disconnect(Component.literal("FloodAuth: " + reason));
   }
@@ -175,6 +176,7 @@ public final class AuthorizationTask implements ConfigurationTask {
   }
 
   public void close() {
+    state = Closed.INSTANCE;
     authorization.cancel(true);
   }
 

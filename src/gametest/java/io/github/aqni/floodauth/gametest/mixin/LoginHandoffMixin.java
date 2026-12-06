@@ -4,8 +4,8 @@ import static io.github.aqni.floodauth.gametest.LoginObservations.check;
 
 import com.mojang.authlib.GameProfile;
 import io.github.aqni.floodauth.gametest.TestServerBootstrap;
-import io.github.aqni.floodauth.protocol.ConnectionContext;
 import io.github.aqni.floodauth.protocol.LoginFlow;
+import io.github.aqni.floodauth.protocol.LoginMethod;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerLoginPacketListenerImpl;
@@ -27,7 +27,7 @@ abstract class LoginHandoffMixin {
   @Inject(method = "disconnect", at = @At("HEAD"))
   private void disconnect(Component reason, CallbackInfo ci) {
     var listener = (ServerLoginPacketListenerImpl) (Object) this;
-    if (isAcceptingMessages() && ConnectionContext.customAuthentication(listener))
+    if (isAcceptingMessages() && LoginMethod.customAuthentication(listener))
       check(
           LoginFlow.get(listener) != null,
           "Custom Login released its flow before native disconnect");
@@ -43,14 +43,14 @@ abstract class LoginHandoffMixin {
 
   @Inject(method = "startClientVerification", at = @At("HEAD"))
   private void verification(GameProfile profile, CallbackInfo ci) {
-    if (ConnectionContext.customAuthentication((ServerLoginPacketListenerImpl) (Object) this))
+    if (LoginMethod.customAuthentication((ServerLoginPacketListenerImpl) (Object) this))
       check(server.isSameThread(), "Custom Profile verification left the server thread");
     TestServerBootstrap.recordOperation("verification", profile.id());
   }
 
   @Inject(method = "finishLoginAndWaitForClient", at = @At("HEAD"))
   private void finished(GameProfile profile, CallbackInfo ci) {
-    if (ConnectionContext.customAuthentication((ServerLoginPacketListenerImpl) (Object) this))
+    if (LoginMethod.customAuthentication((ServerLoginPacketListenerImpl) (Object) this))
       check(server.isSameThread(), "Custom LoginFinished left the server thread");
   }
 }

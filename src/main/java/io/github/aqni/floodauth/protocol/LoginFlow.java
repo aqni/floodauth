@@ -8,12 +8,12 @@ import com.mojang.authlib.GameProfile;
 import io.github.aqni.floodauth.FloodAuthMod;
 import io.github.aqni.floodauth.profile.ProfileResolution;
 import io.github.aqni.floodauth.profile.XuidProfileResolver;
-import io.github.aqni.floodauth.protocol.ConnectionContext.Method;
 import net.minecraft.core.UUIDUtil;
 import net.minecraft.network.Connection;
 import net.minecraft.network.PacketSendListener;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.common.ClientboundStoreCookiePacket;
+import net.minecraft.network.protocol.common.ClientboundTransferPacket;
 import net.minecraft.network.protocol.cookie.ClientboundCookieRequestPacket;
 import net.minecraft.network.protocol.cookie.ServerboundCookieResponsePacket;
 import net.minecraft.network.protocol.login.ClientboundLoginDisconnectPacket;
@@ -47,16 +47,15 @@ public final class LoginFlow {
 
   private record MethodCookie(ServerboundHelloPacket hello, long deadline) implements Wait {}
 
-  private record NameLookup(long deadline) implements Wait {}
-
   private record TicketCookie(CompletableFuture<byte[]> reply, long deadline) implements Wait {}
 
-  private record ResolvingIdentity(long deadline) implements Wait {}
+  private record ProfileLookup(long deadline) implements Wait {}
 
   private final MinecraftServer server;
   private final Connection connection;
   private final ServerLoginPacketListenerImpl listener;
   private final FloodAuthMod mod;
+  private ClientboundTransferPacket transfer;
   private State state = Phase.LOGIN;
 
   public LoginFlow(
@@ -74,11 +73,15 @@ public final class LoginFlow {
     return ((LoginAccess) listener).floodauth$flow();
   }
 
+  public void setTransferDestination(ClientboundTransferPacket transfer) {
+    this.transfer = transfer;
+  }
+
   /** Returns true when vanilla may process this Hello. */
   public boolean select(ServerboundHelloPacket hello) {
     requireCurrent();
     if (state != Phase.LOGIN) throw new IllegalStateException("Unexpected Hello");
-    if (ConnectionContext.of(connection).method != null) return true;
+    if (LoginMethod.of(listener) != null) return true;
     state = new MethodCookie(hello, afterSeconds(SELECTION_SECONDS));
     connection.send(new ClientboundCookieRequestPacket(LoginCookies.METHOD));
     return false;
@@ -90,7 +93,7 @@ public final class LoginFlow {
     if (state instanceof MethodCookie method && LoginCookies.METHOD.equals(packet.key())) {
       selectMethod(method, packet.payload());
     } else if (state instanceof TicketCookie ticket && LoginCookies.TICKET.equals(packet.key())) {
-      state = new ResolvingIdentity(afterSeconds(RESOLUTION_SECONDS));
+      state = new ProfileLookup(afterSeconds(RESOLUTION_SECONDS));
       ticket.reply().complete(packet.payload());
     } else {
       throw new IllegalStateException("Unexpected Cookie response");
@@ -99,11 +102,11 @@ public final class LoginFlow {
 
   private void selectMethod(MethodCookie method, byte[] hint) {
     if (LoginCookies.requestsRestore(hint)) {
-      resumeHello(method.hello(), Method.RESTORE);
+      resumeHello(method.hello(), LoginMethod.RESTORE);
     } else if (!server.usesAuthentication()) {
-      resumeHello(method.hello(), Method.AUTHORIZATION);
+      resumeHello(method.hello(), LoginMethod.AUTHORIZATION);
     } else {
-      var lookup = new NameLookup(method.deadline());
+      var lookup = new ProfileLookup(method.deadline());
       state = lookup;
       var hello = method.hello();
       var resolver = server.services().nameToIdCache();
@@ -119,7 +122,7 @@ public final class LoginFlow {
                 if (!current() || state != lookup || disconnectIfExpired(System.nanoTime())) return;
                 try {
                   if (error != null) throw new CompletionException(error);
-                  resumeHello(hello, found ? Method.MOJANG : Method.AUTHORIZATION);
+                  resumeHello(hello, found ? LoginMethod.MOJANG : LoginMethod.AUTHORIZATION);
                 } catch (RuntimeException failure) {
                   fail(failure);
                 }
@@ -128,18 +131,17 @@ public final class LoginFlow {
     }
   }
 
-  private void resumeHello(ServerboundHelloPacket hello, Method selected) {
-    ConnectionContext.of(connection).method = selected;
+  private void resumeHello(ServerboundHelloPacket hello, LoginMethod selected) {
     state = Phase.LOGIN;
-    listener.handleHello(hello);
+    ((LoginAccess) listener).floodauth$resumeHello(hello, selected);
   }
 
   /** Called only by vanilla's authentication thread; no mutable flow state is written here. */
   public ProfileResolution authenticate(String name) {
-    var method = ConnectionContext.of(connection).method;
-    if (method == Method.AUTHORIZATION)
+    var method = LoginMethod.of(listener);
+    if (method == LoginMethod.AUTHORIZATION)
       return new ProfileResolution.Resolved(UUIDUtil.createOfflineProfile(name));
-    if (method != Method.RESTORE)
+    if (method != LoginMethod.RESTORE)
       throw new IllegalStateException("No custom authentication selected");
     try {
       long deadline = afterSeconds(TICKET_SECONDS);
@@ -178,9 +180,9 @@ public final class LoginFlow {
   public void authenticated(GameProfile profile) {
     server.execute(() -> {
       if (!current() || disconnectIfExpired(System.nanoTime())) return;
-      var method = ConnectionContext.of(connection).method;
-      if (!(state instanceof ResolvingIdentity && method == Method.RESTORE)
-          && !(state == Phase.LOGIN && method == Method.AUTHORIZATION)) return;
+      var method = LoginMethod.of(listener);
+      if (!(state instanceof ProfileLookup && method == LoginMethod.RESTORE)
+          && !(state == Phase.LOGIN && method == LoginMethod.AUTHORIZATION)) return;
       state = Phase.ADMITTED;
       try {
         ((LoginAccess) listener).floodauth$acceptProfile(profile);
@@ -228,15 +230,24 @@ public final class LoginFlow {
   public boolean finishLogin(ServerConfigurationPacketListenerImpl configuration) {
     if (state == Phase.CLOSED) return true;
     close();
-    var method = ConnectionContext.of(connection).method;
-    if (method == Method.AUTHORIZATION) {
+    var method = LoginMethod.of(listener);
+    if (method == LoginMethod.AUTHORIZATION) {
+      if (transfer == null) {
+        configuration.disconnect(Component.literal("FloodAuth: Missing transfer destination"));
+        return true;
+      }
       ((AuthorizationTask.Owner) configuration)
           .floodauth$startAuthorization(
               new AuthorizationTask(
-                  server, connection, configuration, mod.authorizations(), mod.tickets()));
+                  server,
+                  connection,
+                  configuration,
+                  mod.authorizations(),
+                  mod.tickets(),
+                  transfer));
       return true;
     }
-    if (method == Method.RESTORE) {
+    if (method == LoginMethod.RESTORE) {
       configuration.send(new ClientboundStoreCookiePacket(LoginCookies.METHOD, new byte[0]));
     }
     return false;
