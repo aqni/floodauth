@@ -31,8 +31,6 @@ import net.minecraft.util.Util;
 
 /** A Fabric early task: C1 transfers instead of completing into world configuration. */
 public final class AuthorizationTask implements ConfigurationTask {
-  private static final Identifier CHECK =
-      Identifier.fromNamespaceAndPath("floodauth", "check_auth");
   private static final Identifier CANCEL = Identifier.fromNamespaceAndPath("floodauth", "cancel");
   private static final int DISCONNECT_PING = 0xF100DA;
 
@@ -47,7 +45,7 @@ public final class AuthorizationTask implements ConfigurationTask {
     }
   }
 
-  private record Ready(DeviceGrant grant) implements State {
+  private record AwaitingPoll(DeviceGrant grant) implements State {
     @Override
     public boolean expired() {
       return grant.remaining().isZero();
@@ -121,24 +119,12 @@ public final class AuthorizationTask implements ConfigurationTask {
         && current();
   }
 
-  private void show(DeviceGrant grant, String status) {
-    listener.send(
-        new ClientboundShowDialogPacket(
-            Holder.direct(AuthorizationDialog.create(grant.prompt(), status, CHECK, CANCEL))));
-  }
-
   /** Called after vanilla's packet-thread check. */
   public void handleAction(Identifier action, boolean hasPayload) {
     if (!accepts()) return;
     if (hasPayload) reject("Unexpected authentication action");
     else if (action.equals(CANCEL)) reject("Authentication cancelled");
-    else if (!action.equals(CHECK)) reject("Unknown authentication action");
-    else if (state instanceof Ready ready) {
-      listener.send(ClientboundClearDialogPacket.INSTANCE);
-      var service = authorizations;
-      var grant = ready.grant();
-      state = new Checking(grant, submit(() -> service.check(grant)));
-    }
+    else reject("Unknown authentication action");
   }
 
   /** Vanilla owns task ticking and keep-alives; consume completion before checking expiration. */
@@ -152,16 +138,18 @@ public final class AuthorizationTask implements ConfigurationTask {
     try {
       // Consume a completed authorization even when delivery was queued past its deadline.
       if (current instanceof Starting starting && starting.task().isDone())
-        ready(starting.task().get(), AuthorizationDialog.INSTRUCTIONS);
+        showPrompt(starting.task().get());
       else if (current instanceof Checking checking && checking.task().isDone())
         checked(checking.task().get());
       else if (current.expired()) {
         if (current instanceof Disconnecting ending) finishDisconnect(ending.details());
         else
           reject(
-              current instanceof Ready || current instanceof Checking
+              current instanceof AwaitingPoll || current instanceof Checking
                   ? "Device code expired"
                   : "Connection timed out");
+      } else if (current instanceof AwaitingPoll(var grant) && grant.pollDue()) {
+        state = new Checking(grant, submit(() -> authorizations.check(grant)));
       }
     } catch (GeneralSecurityException | IOException error) {
       LOGGER.error("Login ticket signing failed", error);
@@ -181,20 +169,21 @@ public final class AuthorizationTask implements ConfigurationTask {
         && get(listener) == this;
   }
 
-  private void ready(DeviceGrant grant, String message) {
+  private void showPrompt(DeviceGrant grant) {
     if (grant.remaining().isZero()) {
       reject("Device code expired");
       return;
     }
-    state = new Ready(grant);
-    show(grant, message);
+    state = new AwaitingPoll(grant);
+    listener.send(
+        new ClientboundShowDialogPacket(
+            Holder.direct(AuthorizationDialog.create(grant.prompt(), CANCEL))));
   }
 
   private void checked(XboxAuthorization.CheckResult result)
       throws GeneralSecurityException, IOException {
     switch (result) {
-      case XboxAuthorization.Waiting(var reason, var next) ->
-          ready(next, AuthorizationDialog.status(reason));
+      case DeviceGrant next -> state = new AwaitingPoll(next);
       case XboxAuthorization.Issued(var xuid, var gamertag) ->
           handoff(tickets.sign(xuid, gamertag));
     }

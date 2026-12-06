@@ -93,6 +93,10 @@ public final class OAuthFixture implements AutoCloseable {
   }
 
   void deviceCodeLifetime(int seconds) {
+    deviceCodeLifetime(seconds, 1);
+  }
+
+  void deviceCodeLifetime(int seconds, int interval) {
     server.stubFor(
         post("/consumers/oauth2/v2.0/devicecode")
             .withRequestBody(containing("scope=XboxLive.signin"))
@@ -100,9 +104,9 @@ public final class OAuthFixture implements AutoCloseable {
                 okJson(
                     """
                     {"device_code":"test-device-secret","user_code":"TEST1234",
-                     "verification_uri":"https://microsoft.com/devicelogin","expires_in":%d,"interval":1}
+                     "verification_uri":"https://microsoft.com/devicelogin","expires_in":%d,"interval":%d}
                     """
-                        .formatted(seconds))));
+                        .formatted(seconds, interval))));
   }
 
   void joinJava(String digest) {

@@ -223,7 +223,7 @@ final class ServerLoginProbe {
       var name = field(owner, "state").getClass().getSimpleName();
       return switch (name) {
         case "Starting" -> "STARTING";
-        case "Ready" -> "ACTIVE";
+        case "AwaitingPoll" -> "ACTIVE";
         case "Checking" -> "CHECKING";
         default -> name;
       };

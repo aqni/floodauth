@@ -30,7 +30,7 @@ public final class FloodAuthMod implements DedicatedServerModInitializer {
     LoginFlow.register(tickets);
     AuthorizationTask.register(authorizations, tickets);
     LOGGER.info(
-        "Device Code authentication enabled; scope={}, manual checks", XboxAuthorization.SCOPE);
+        "Device Code authentication enabled; scope={}, automatic polling", XboxAuthorization.SCOPE);
   }
 
   public LoginTicket tickets() {

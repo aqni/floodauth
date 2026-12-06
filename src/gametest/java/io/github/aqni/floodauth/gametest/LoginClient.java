@@ -4,7 +4,6 @@ import static io.github.aqni.floodauth.gametest.LoginObservations.check;
 
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.TimeUnit;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 import net.minecraft.client.gui.components.AbstractButton;
 import net.minecraft.client.gui.components.AbstractStringWidget;
@@ -89,16 +88,6 @@ final class LoginClient {
 
   static Map<net.minecraft.resources.Identifier, byte[]> handoff(byte[] ticket) {
     return Map.of(LoginObservations.METHOD, new byte[] {1}, LoginObservations.COOKIE, ticket);
-  }
-
-  static void completeAuthorization(ClientGameTestContext context) {
-    waitForCheckInterval(context);
-    clickDialog(context, "Continue");
-  }
-
-  static void waitForCheckInterval(ClientGameTestContext context) {
-    long ready = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1100);
-    context.waitFor(c -> System.nanoTime() - ready >= 0, 200);
   }
 
   static void waitForRejection(ClientGameTestContext context, String reason) {

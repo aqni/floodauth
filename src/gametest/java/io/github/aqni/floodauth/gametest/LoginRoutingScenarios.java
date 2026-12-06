@@ -1,6 +1,5 @@
 package io.github.aqni.floodauth.gametest;
 
-import static io.github.aqni.floodauth.gametest.LoginClient.waitForCheckInterval;
 import static io.github.aqni.floodauth.gametest.LoginObservations.FINAL;
 import static io.github.aqni.floodauth.gametest.LoginObservations.check;
 
@@ -136,9 +135,6 @@ record LoginRoutingScenarios(
                   && !account.cookieRequested,
               "Offline server did not route the declared Java account into Xbox authentication");
           account.configure();
-          account.await(context, () -> account.checkAction != null);
-          waitForCheckInterval(context);
-          account.checkAuthorization();
           account.await(context, () -> account.transfer != null);
           server.waitFor(context, state -> state.activeSessions() == 0);
           try (var restored =

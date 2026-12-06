@@ -59,7 +59,7 @@ public final class XboxAuthorization {
    * Immutable authorization snapshot; exposes the prompt and remaining lifetime, never the device
    * secret.
    */
-  public static final class DeviceGrant {
+  public static final class DeviceGrant implements CheckResult {
     private final Prompt prompt;
     private final String deviceCode;
     private final long expiresAtNanos;
@@ -86,6 +86,10 @@ public final class XboxAuthorization {
       return prompt;
     }
 
+    public boolean pollDue() {
+      return clock.getAsLong() - nextCheckNanos >= 0;
+    }
+
     public Duration remaining() {
       return Duration.ofNanos(Math.max(0, expiresAtNanos - clock.getAsLong()));
     }
@@ -96,17 +100,9 @@ public final class XboxAuthorization {
     }
   }
 
-  public sealed interface CheckResult permits Issued, Waiting {}
+  public sealed interface CheckResult permits Issued, DeviceGrant {}
 
   public record Issued(Xuid xuid, String gamertag) implements CheckResult {}
-
-  public enum Pending {
-    WAITING,
-    COOLDOWN,
-    RETRY
-  }
-
-  public record Waiting(Pending reason, DeviceGrant next) implements CheckResult {}
 
   /** Only local messages are exposed to clients; raw responses and credentials are never logged. */
   public static final class Failure extends RuntimeException {
@@ -146,7 +142,7 @@ public final class XboxAuthorization {
   }
 
   /**
-   * Requests a device code within the service operation limit; never polls automatically.
+   * Requests a device code within the service operation limit.
    *
    * @throws InterruptedException if the caller interrupts this blocking operation
    */
@@ -190,8 +186,8 @@ public final class XboxAuthorization {
   }
 
   /**
-   * Checks this snapshot once, bounded by its lifetime and the service operation limit. Waiting
-   * returns the next immutable snapshot, including cooldown and retry backoff.
+   * Checks this snapshot once, bounded by its lifetime and the service operation limit. A pending
+   * result carries the earliest time for the next poll.
    *
    * @throws InterruptedException if the caller interrupts this blocking operation
    */
@@ -201,8 +197,8 @@ public final class XboxAuthorization {
       throw failure("Device code expired");
     }
     XboxHttp.ensureNotInterrupted();
-    if (now - grant.nextCheckNanos < 0) {
-      return new Waiting(Pending.COOLDOWN, grant);
+    if (!grant.pollDue()) {
+      return grant;
     }
 
     long remaining = Math.min(grant.expiresAtNanos - now, OPERATION_TIMEOUT.toNanos());
@@ -226,8 +222,11 @@ public final class XboxAuthorization {
         // Only failures of the token request can return a retry snapshot.
         exchange.ensureActive();
         if (!error.retryable) throw error;
-        long interval = Math.min(grant.intervalNanos * 2, Duration.ofMinutes(1).toNanos());
-        return pending(Pending.RETRY, grant, interval, Math.max(interval, error.retryAfterNanos));
+        long interval =
+            Math.max(
+                grant.intervalNanos,
+                Math.min(grant.intervalNanos * 2, Duration.ofMinutes(1).toNanos()));
+        return pending(grant, interval, Math.max(interval, error.retryAfterNanos));
       }
       if (response.status() == 400) {
         return handleTokenError(grant, response.body());
@@ -253,12 +252,12 @@ public final class XboxAuthorization {
     }
   }
 
-  private Waiting handleTokenError(DeviceGrant grant, GsonObject response) {
+  private DeviceGrant handleTokenError(DeviceGrant grant, GsonObject response) {
     String error = response.reqString("error");
     if (error.equals("authorization_pending") || error.equals("slow_down")) {
       long interval =
           grant.intervalNanos + (error.equals("slow_down") ? Duration.ofSeconds(5).toNanos() : 0);
-      return pending(Pending.WAITING, grant, interval, interval);
+      return pending(grant, interval, interval);
     }
     throw failure(
         switch (error) {
@@ -293,16 +292,14 @@ public final class XboxAuthorization {
     return "error=" + error + ", error_codes=" + codes;
   }
 
-  private Waiting pending(Pending reason, DeviceGrant grant, long intervalNanos, long delayNanos) {
-    var next =
-        new DeviceGrant(
-            grant.prompt(),
-            grant.deviceCode,
-            grant.expiresAtNanos,
-            clock.getAsLong() + delayNanos,
-            intervalNanos,
-            clock);
-    return new Waiting(reason, next);
+  private DeviceGrant pending(DeviceGrant grant, long intervalNanos, long delayNanos) {
+    return new DeviceGrant(
+        grant.prompt(),
+        grant.deviceCode,
+        grant.expiresAtNanos,
+        clock.getAsLong() + delayNanos,
+        intervalNanos,
+        clock);
   }
 
   private Issued fetchAccount(XboxHttp.Exchange exchange, String accessToken)

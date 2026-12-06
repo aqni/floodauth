@@ -2,7 +2,6 @@ package io.github.aqni.floodauth.gametest;
 
 import static io.github.aqni.floodauth.gametest.LinkApiFixture.LINKED;
 import static io.github.aqni.floodauth.gametest.LoginClient.click;
-import static io.github.aqni.floodauth.gametest.LoginClient.completeAuthorization;
 import static io.github.aqni.floodauth.gametest.LoginClient.connect;
 import static io.github.aqni.floodauth.gametest.LoginClient.disconnect;
 import static io.github.aqni.floodauth.gametest.LoginClient.handoff;
@@ -91,7 +90,6 @@ record HandoffScenarios(
     int requestsBeforeLinked = links.requests.get();
     connect(context, null);
     context.waitForScreen(DialogScreen.class);
-    completeAuthorization(context);
     context.waitFor(
         c -> c.level != null && c.player != null && c.player.getUUID().equals(LINKED.id()), 1200);
     check(

@@ -96,18 +96,18 @@ class XboxAuthorizationTest {
     var previous = grant;
     tokenError("slow_down");
     advance(5);
-    var waiting = assertInstanceOf(XboxAuthorization.Waiting.class, client.check(previous));
-    assertEquals(XboxAuthorization.Pending.WAITING, waiting.reason());
-    assertNotSame(previous, waiting.next());
-    assertEquals(previous.prompt(), waiting.next().prompt());
-    assertEquals(previous.remaining(), waiting.next().remaining());
-    assertFalse(waiting.next().toString().contains("secret-device-code"));
+    var waiting = assertInstanceOf(XboxAuthorization.DeviceGrant.class, client.check(previous));
+    assertFalse(waiting.pollDue());
+    assertNotSame(previous, waiting);
+    assertEquals(previous.prompt(), waiting.prompt());
+    assertEquals(previous.remaining(), waiting.remaining());
+    assertFalse(waiting.toString().contains("secret-device-code"));
     advance(5);
-    var cooldown = assertInstanceOf(XboxAuthorization.Waiting.class, client.check(waiting.next()));
-    assertEquals(XboxAuthorization.Pending.COOLDOWN, cooldown.reason());
+    var cooldown = assertInstanceOf(XboxAuthorization.DeviceGrant.class, client.check(waiting));
+    assertSame(waiting, cooldown);
     mock.verify(1, postRequestedFor(urlEqualTo("/token")));
-    var oldSnapshot = assertInstanceOf(XboxAuthorization.Waiting.class, client.check(previous));
-    assertEquals(XboxAuthorization.Pending.WAITING, oldSnapshot.reason());
+    var oldSnapshot = assertInstanceOf(XboxAuthorization.DeviceGrant.class, client.check(previous));
+    assertNotSame(previous, oldSnapshot);
     mock.verify(2, postRequestedFor(urlEqualTo("/token")));
   }
 
@@ -139,7 +139,7 @@ class XboxAuthorizationTest {
   }
 
   @Test
-  void requestsOnlyXboxSignInAndNeverPollsUntilAsked() throws Exception {
+  void requestsOnlyXboxSignInAndWaitsForTheFirstPoll() throws Exception {
     var challenge = begin();
     assertEquals("ABCD1234", challenge.userCode());
     assertEquals(URI.create("https://microsoft.com/devicelogin"), challenge.verificationUri());
@@ -152,7 +152,7 @@ class XboxAuthorizationTest {
         form(request.getBodyAsString()));
     clock.addAndGet(Duration.ofSeconds(30).toNanos());
     mock.verify(0, postRequestedFor(urlEqualTo("/token")));
-    assertWaiting(XboxAuthorization.Pending.WAITING);
+    assertRescheduled();
     assertEquals(
         Map.of(
             "client_id",
@@ -162,26 +162,26 @@ class XboxAuthorizationTest {
             "grant_type",
             "urn:ietf:params:oauth:grant-type:device_code"),
         form(mock.findAll(postRequestedFor(urlEqualTo("/token"))).getFirst().getBodyAsString()));
-    assertWaiting(XboxAuthorization.Pending.COOLDOWN);
+    assertCoolingDown();
     mock.verify(1, postRequestedFor(urlEqualTo("/token")));
   }
 
   @Test
   void respectsInitialCooldownAndSlowDownWithoutSleeping() throws Exception {
     begin();
-    assertWaiting(XboxAuthorization.Pending.COOLDOWN);
+    assertCoolingDown();
     mock.verify(0, postRequestedFor(urlEqualTo("/token")));
     tokenError("slow_down");
     advance(5);
-    assertWaiting(XboxAuthorization.Pending.WAITING);
+    assertRescheduled();
     advance(9);
-    assertWaiting(XboxAuthorization.Pending.COOLDOWN);
+    assertCoolingDown();
     mock.verify(1, postRequestedFor(urlEqualTo("/token")));
     advance(1);
     tokenError("authorization_pending");
-    assertWaiting(XboxAuthorization.Pending.WAITING);
+    assertRescheduled();
     advance(9);
-    assertWaiting(XboxAuthorization.Pending.COOLDOWN);
+    assertCoolingDown();
   }
 
   @Test
@@ -293,12 +293,12 @@ class XboxAuthorizationTest {
   void pendingSlowDownAndCooldownAreNotLoggedAsFailures() throws Exception {
     try (var logs = new OAuthLogs()) {
       begin();
-      assertWaiting(XboxAuthorization.Pending.COOLDOWN);
+      assertCoolingDown();
       advance(5);
-      assertWaiting(XboxAuthorization.Pending.WAITING);
+      assertRescheduled();
       tokenError("slow_down");
       advance(5);
-      assertWaiting(XboxAuthorization.Pending.WAITING);
+      assertRescheduled();
       assertTrue(logs.messages.isEmpty(), "Expected OAuth polling responses must not warn");
       mock.verify(2, postRequestedFor(urlEqualTo("/token")));
     }
@@ -385,12 +385,12 @@ class XboxAuthorizationTest {
       mock.stubFor(
           post("/token").willReturn(aResponse().withStatus(429).withHeader("Retry-After", "30")));
       advance(5);
-      assertWaiting(XboxAuthorization.Pending.RETRY);
+      assertRescheduled();
       assertEquals(
           List.of(
               "Authentication HTTP failure: stage=token, status=429, jsonValid=false, error=unrecognized, error_codes=[]"),
           logs.messages);
-      assertWaiting(XboxAuthorization.Pending.COOLDOWN);
+      assertCoolingDown();
       assertEquals(1, logs.messages.size());
     }
   }
@@ -555,17 +555,31 @@ class XboxAuthorizationTest {
   }
 
   @Test
-  void transientErrorsRequireAnotherManualCheckAndBackOff() throws Exception {
+  void transientErrorsBackOffBeforeTheNextPoll() throws Exception {
     begin();
     mock.stubFor(post("/token").willReturn(aResponse().withStatus(503).withBody("not JSON")));
     advance(5);
-    assertWaiting(XboxAuthorization.Pending.RETRY);
+    assertRescheduled();
     advance(9);
-    assertWaiting(XboxAuthorization.Pending.COOLDOWN);
+    assertCoolingDown();
     mock.verify(1, postRequestedFor(urlEqualTo("/token")));
     advance(1);
     authorize("XboxLive.signin");
     assertInstanceOf(XboxAuthorization.Issued.class, check());
+  }
+
+  @Test
+  void backoffRespectsProviderIntervalsLongerThanOneMinute() throws Exception {
+    var response = challenge("code").replace("\"interval\":5", "\"interval\":90");
+    mock.stubFor(post("/devicecode").willReturn(okJson(response)));
+    mock.stubFor(post("/token").willReturn(aResponse().withStatus(503)));
+    begin();
+    advance(90);
+    assertRescheduled();
+    advance(89);
+    assertCoolingDown();
+    advance(1);
+    assertRescheduled();
   }
 
   @Test
@@ -574,9 +588,9 @@ class XboxAuthorizationTest {
     mock.stubFor(
         post("/token").willReturn(aResponse().withStatus(429).withHeader("Retry-After", "30")));
     advance(5);
-    assertWaiting(XboxAuthorization.Pending.RETRY);
+    assertRescheduled();
     advance(29);
-    assertWaiting(XboxAuthorization.Pending.COOLDOWN);
+    assertCoolingDown();
     advance(1);
     authorize("XboxLive.signin");
     mock.stubFor(post("/xsts").willReturn(aResponse().withStatus(503)));
@@ -607,10 +621,7 @@ class XboxAuthorizationTest {
     advance(5);
     try (var logs = new OAuthLogs()) {
       executor.execute(query);
-      assertEquals(
-          XboxAuthorization.Pending.RETRY,
-          assertInstanceOf(XboxAuthorization.Waiting.class, query.get(5, TimeUnit.SECONDS))
-              .reason());
+      assertInstanceOf(XboxAuthorization.DeviceGrant.class, query.get(5, TimeUnit.SECONDS));
       assertTrue(
           pendingAtToken.get(), "The token request must reach the server while check is pending");
       assertEquals(
@@ -618,7 +629,7 @@ class XboxAuthorizationTest {
               "Authentication HTTP failure: stage=token, outcome=transport_error, exception=java.net.http.HttpTimeoutException"),
           logs.messages);
     }
-    assertWaiting(XboxAuthorization.Pending.COOLDOWN);
+    assertCoolingDown();
     advance(10);
     mock.verify(1, postRequestedFor(urlEqualTo("/token")));
     mock.verify(0, postRequestedFor(urlEqualTo("/user")));
@@ -799,12 +810,21 @@ class XboxAuthorizationTest {
 
   private XboxAuthorization.CheckResult check() throws InterruptedException {
     var result = client.check(grant);
-    if (result instanceof XboxAuthorization.Waiting waiting) grant = waiting.next();
+    if (result instanceof XboxAuthorization.DeviceGrant next) grant = next;
     return result;
   }
 
-  private void assertWaiting(XboxAuthorization.Pending expected) throws InterruptedException {
-    assertEquals(expected, assertInstanceOf(XboxAuthorization.Waiting.class, check()).reason());
+  private void assertRescheduled() throws InterruptedException {
+    assertTrue(grant.pollDue());
+    var previous = grant;
+    assertInstanceOf(XboxAuthorization.DeviceGrant.class, check());
+    assertNotSame(previous, grant);
+    assertFalse(grant.pollDue());
+  }
+
+  private void assertCoolingDown() throws InterruptedException {
+    assertFalse(grant.pollDue());
+    assertSame(grant, check());
   }
 
   private void beforeResponse(String path, Runnable action) {

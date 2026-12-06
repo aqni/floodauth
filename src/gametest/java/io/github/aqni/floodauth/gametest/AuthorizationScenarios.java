@@ -2,11 +2,9 @@ package io.github.aqni.floodauth.gametest;
 
 import static io.github.aqni.floodauth.gametest.LoginClient.click;
 import static io.github.aqni.floodauth.gametest.LoginClient.clickDialog;
-import static io.github.aqni.floodauth.gametest.LoginClient.completeAuthorization;
 import static io.github.aqni.floodauth.gametest.LoginClient.connect;
 import static io.github.aqni.floodauth.gametest.LoginClient.verifyDialogActions;
 import static io.github.aqni.floodauth.gametest.LoginClient.verifyDialogText;
-import static io.github.aqni.floodauth.gametest.LoginClient.waitForCheckInterval;
 import static io.github.aqni.floodauth.gametest.LoginClient.waitForRejection;
 import static io.github.aqni.floodauth.gametest.LoginObservations.FINAL;
 import static io.github.aqni.floodauth.gametest.LoginObservations.check;
@@ -26,7 +24,8 @@ record AuthorizationScenarios(
 
   GameProfile openDialog() {
     connect(context, null);
-    verifyDialogText(context, "Enter the code online, then continue.");
+    verifyDialogText(
+        context, "Enter the code online. You will join automatically after signing in.");
     oauth.verifyBlockListRequest();
     verifyDialogActions(context);
     check(LoginObservations.profiles.size() == 1, "Expected first LoginFinished");
@@ -69,7 +68,7 @@ record AuthorizationScenarios(
     try (var early = new LoginProbe("EarlyFinishProbe")) {
       early.awaitProfile(context);
       early.configure();
-      early.await(context, () -> early.checkAction != null);
+      early.await(context, () -> early.cancelAction != null);
       early.finishConfigurationEarly();
       early.awaitRejection(context);
       check(
@@ -80,8 +79,7 @@ record AuthorizationScenarios(
       try (var invalid = new LoginProbe(withPayload ? "BadPayload" : "BadAction")) {
         invalid.awaitProfile(context);
         invalid.configure();
-        invalid.await(context, () -> invalid.checkAction != null);
-        int tokenRequests = oauth.tokenRequests();
+        invalid.await(context, () -> invalid.cancelAction != null);
         invalid.invalidAuthorizationAction(withPayload);
         invalid.awaitRejection(context);
         String expected =
@@ -89,9 +87,7 @@ record AuthorizationScenarios(
         String reason = invalid.rejection.getString();
         check(reason.contains(expected), "Expected '" + expected + "', received '" + reason + "'");
         check(
-            oauth.tokenRequests() == tokenRequests
-                && invalid.transfer == null
-                && server.state().operations().isEmpty(),
+            invalid.transfer == null && server.state().operations().isEmpty(),
             "Malformed authorization action reached authentication or admission");
       }
     }
@@ -99,20 +95,16 @@ record AuthorizationScenarios(
 
   byte[] authorizeAndEnterWorld(GameProfile temporary) {
     int requestsBeforeLogin = links.requests.get();
-    waitForCheckInterval(context);
-    check(oauth.tokenRequests() == 0, "Device Code polled without a user action");
-    clickDialog(context, "Continue");
-    verifyDialogText(context, "Finish signing in, then try again.");
-    check(oauth.tokenRequests() == 1, "Manual check did not send exactly one token request");
+    var prompt = context.computeOnClient(c -> c.gui.screen());
+    int before = oauth.tokenRequests();
+    context.waitFor(c -> oauth.tokenRequests() > before, 200);
+    context.runOnClient(
+        c -> check(c.gui.screen() == prompt, "Polling replaced the device-code dialog"));
     check(links.requests.get() == requestsBeforeLogin, "Pending OAuth queried Floodgate");
     check(
         server.state().operations().isEmpty() && LoginObservations.packets.isEmpty(),
         "Pending OAuth issued a handoff or prepared a player");
-    clickDialog(context, "Continue");
-    verifyDialogText(context, "Try again in a moment.");
-    check(oauth.tokenRequests() == 1, "Cooldown did not suppress the repeated check");
     oauth.authorize();
-    completeAuthorization(context);
     context.waitFor(
         c -> c.level != null && c.player != null && c.player.getUUID().equals(FINAL.id()), 1200);
     check(
@@ -174,17 +166,16 @@ record AuthorizationScenarios(
     waitForRejection(context, "Authentication cancelled");
 
     oauth.tokenUnavailable();
+    int beforeUnavailable = oauth.tokenRequests();
     connect(context, null);
     context.waitForScreen(DialogScreen.class);
-    completeAuthorization(context);
-    verifyDialogText(context, "Service unavailable. Try again later.");
+    context.waitFor(c -> oauth.tokenRequests() > beforeUnavailable, 200);
     clickDialog(context, "Cancel");
     waitForRejection(context, "Authentication cancelled");
 
     oauth.tokenError("authorization_declined");
     connect(context, null);
     context.waitForScreen(DialogScreen.class);
-    completeAuthorization(context);
     waitForRejection(context, "Authorization declined");
     check(
         server.state().operations().size() == operations,
@@ -197,7 +188,6 @@ record AuthorizationScenarios(
     int linksBeforeOAuthCancel = links.requests.get();
     connect(context, null);
     context.waitForScreen(DialogScreen.class);
-    completeAuthorization(context);
     server.waitFor(context, LoginObservations.ServerState::checking);
     context.runOnClient(
         c -> check(click(c.gui.screen(), "Cancel"), "Missing HTTP cancellation button"));
@@ -211,20 +201,20 @@ record AuthorizationScenarios(
         "Cancelled OAuth continued the identity chain or issued a handoff");
     oauth.authorize();
     LoggerFactory.getLogger("floodauth-test")
-        .info("Device Code verified manual checks and HTTP cancellation");
+        .info("Device Code verified automatic polling and HTTP cancellation");
   }
 
   void verifyDeviceCodeExpiry() {
     int packetsBeforeErrors = LoginObservations.packets.size();
     int checksBeforeExpiry = oauth.tokenRequests();
-    oauth.deviceCodeLifetime(3);
+    oauth.deviceCodeLifetime(3, 5);
     try {
       connect(context, null);
       context.waitForScreen(DialogScreen.class);
       server.waitFor(context, LoginObservations.ServerState::authenticationConfiguration);
       long promptShown = System.nanoTime();
       check(server.state().activeSessions() == 1, "Idle authorization did not hold its slot");
-      // No clicks: the native connection must end when Microsoft's expires_in elapses.
+      // The grant expires before the first poll is due.
       waitForRejection(context, "Device code expired");
       server.waitFor(context, state -> state.activeSessions() == 0);
       check(
@@ -243,9 +233,7 @@ record AuthorizationScenarios(
     try (var delayed = new LoginProbe("DelayedIssued")) {
       delayed.awaitProfile(context);
       delayed.configure();
-      delayed.await(context, () -> delayed.checkAction != null);
-      waitForCheckInterval(context);
-      delayed.checkAuthorization();
+      delayed.await(context, () -> delayed.cancelAction != null);
       server.waitFor(context, LoginObservations.ServerState::checking);
       server.deliverIssuedAfterExpiry();
       delayed.await(context, () -> delayed.transfer != null || delayed.rejection != null);
@@ -265,19 +253,16 @@ record AuthorizationScenarios(
   void verifyTransferAddress() {
     // Physical TCP connects to 25566. The handshake advertises another public entry port.
     int beforeAddressProbe = server.state().operations().size();
+    int beforeAddressPoll = oauth.tokenRequests();
     try (var address = LoginProbe.advertisedAddress("LOCALHOST", 41234)) {
       address.awaitProfile(context);
       address.configure();
-      address.await(context, () -> address.checkAction != null);
-      waitForCheckInterval(context);
-      int beforeDuplicateChecks = oauth.tokenRequests();
+      address.await(context, () -> address.cancelAction != null);
       int beforeC1Links = links.requests.get();
-      address.checkAuthorization();
-      address.checkAuthorization();
       address.await(context, () -> address.transfer != null);
       check(
-          oauth.tokenRequests() == beforeDuplicateChecks + 1,
-          "Repeated checks started overlapping authorization operations");
+          oauth.tokenRequests() == beforeAddressPoll + 1,
+          "Expected exactly one automatic token request for the successful grant");
       check(
           links.requests.get() == beforeC1Links,
           "C1 resolved identity before issuing its XUID ticket");
