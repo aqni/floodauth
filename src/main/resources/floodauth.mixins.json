@@ -9,7 +9,7 @@
 		"LoginAuthenticatorMixin",
 		"FloodgateAccess",
 		"FloodgateModAccess",
-		"ProfileResolverMixin"
+		"MinecraftServerMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

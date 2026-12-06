@@ -6,8 +6,8 @@ import module java.base;
 
 import com.mojang.authlib.GameProfile;
 import io.github.aqni.floodauth.FloodAuthMod;
+import io.github.aqni.floodauth.profile.FloodgateProfiles;
 import io.github.aqni.floodauth.profile.ProfileResolution;
-import io.github.aqni.floodauth.profile.XuidProfileResolver;
 import net.minecraft.core.UUIDUtil;
 import net.minecraft.network.Connection;
 import net.minecraft.network.PacketSendListener;
@@ -162,8 +162,7 @@ public final class LoginFlow {
               .get(TICKET_SECONDS, TimeUnit.SECONDS);
       if (encoded == null) throw new IllegalStateException("Missing login ticket");
       var ticket = mod.tickets().verify(encoded);
-      return ((XuidProfileResolver) server.services().profileResolver())
-          .floodauth$fetchByNameAndXuid(ticket.gamertag(), ticket.xuid());
+      return FloodgateProfiles.of(server).get(ticket.gamertag(), ticket.xuid());
     } catch (InterruptedException error) {
       Thread.currentThread().interrupt();
       throw new CompletionException(error);

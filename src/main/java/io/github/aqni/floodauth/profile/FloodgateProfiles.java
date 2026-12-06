@@ -11,6 +11,7 @@ import io.github.aqni.floodauth.auth.Xuid;
 import io.github.aqni.floodauth.mixin.FloodgateAccess;
 import io.github.aqni.floodauth.mixin.FloodgateModAccess;
 import java.time.Duration;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.players.ProfileResolver;
 import org.geysermc.floodgate.api.FloodgateApi;
 import org.geysermc.floodgate.core.addon.data.HandshakeDataImpl;
@@ -19,23 +20,33 @@ import org.geysermc.floodgate.core.util.LanguageManager;
 import org.geysermc.floodgate.mod.FloodgateMod;
 import org.geysermc.floodgate.util.BedrockData;
 
-/** Cached Xbox identities and properties for one vanilla profile resolver. */
+/** Cached Xbox identities and properties for one Minecraft server. */
 public final class FloodgateProfiles {
+  public interface Owner {
+    FloodgateProfiles floodauth$profiles();
+  }
+
+  public static FloodgateProfiles of(MinecraftServer server) {
+    return ((Owner) server).floodauth$profiles();
+  }
+
   private record NameAndXuid(String name, Xuid xuid) {}
 
   private final LoadingCache<NameAndXuid, ProfileResolution> profiles;
 
-  public FloodgateProfiles(ProfileResolver resolver) {
-    this(resolver, Ticker.systemTicker());
+  public FloodgateProfiles(MinecraftServer server) {
+    this(server, Ticker.systemTicker());
   }
 
-  public FloodgateProfiles(ProfileResolver resolver, Ticker ticker) {
+  public FloodgateProfiles(MinecraftServer server, Ticker ticker) {
     profiles =
         CacheBuilder.newBuilder()
             .expireAfterAccess(Duration.ofMinutes(10))
             .maximumSize(256)
             .ticker(ticker)
-            .build(CacheLoader.from(key -> resolve(key.name(), key.xuid(), resolver)));
+            .build(
+                CacheLoader.from(
+                    key -> resolve(key.name(), key.xuid(), server.services().profileResolver())));
   }
 
   public ProfileResolution get(String name, Xuid xuid) {
