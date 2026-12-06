@@ -75,8 +75,6 @@ final class TestServer implements AutoCloseable {
       process =
           new ProcessBuilder(
                   ProcessHandle.current().info().command().orElseThrow(),
-                  // Floodgate b69 must finish injection before the first handshake read.
-                  "-Dio.netty.eventLoopThreads=1",
                   "-Dfabric.gameJarPath=" + install.resolve("server.jar"),
                   "-Dfabric.addMods=" + serverMods,
                   "-Dfloodauth.test.oauthUrl=" + oauth.baseUrl(),

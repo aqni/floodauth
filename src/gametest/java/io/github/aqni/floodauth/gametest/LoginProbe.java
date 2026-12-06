@@ -6,6 +6,7 @@ import com.mojang.authlib.GameProfile;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -64,6 +65,7 @@ import net.minecraft.util.Crypt;
  */
 final class LoginProbe implements ClientLoginPacketListener, AutoCloseable {
   private final Connection connection;
+  private final SocketAddress localAddress;
   private final byte[] ticket;
   private final boolean answerCookie;
   private final boolean premium;
@@ -164,9 +166,13 @@ final class LoginProbe implements ClientLoginPacketListener, AutoCloseable {
     premium = attempt.premium;
     join = attempt.join;
     method = attempt.method;
-    connection =
-        Connection.connectToServer(
-            new InetSocketAddress("127.0.0.1", 25566), EventLoopGroupHolder.remote(false), null);
+    connection = new Connection(PacketFlow.CLIENTBOUND);
+    var transport =
+        Connection.connect(
+            new InetSocketAddress("127.0.0.1", 25566),
+            EventLoopGroupHolder.remote(false),
+            connection);
+    localAddress = transport.syncUninterruptibly().channel().localAddress();
     connection.initiateServerboundPlayConnection(
         attempt.host,
         attempt.port,
@@ -244,7 +250,17 @@ final class LoginProbe implements ClientLoginPacketListener, AutoCloseable {
 
   @Override
   public void onDisconnect(DisconnectionDetails details) {
-    if (rejection == null) rejection = details.reason();
+    if (rejection == null) {
+      rejection = details.reason();
+      org.slf4j.LoggerFactory.getLogger("floodauth-test")
+          .info(
+              "Probe {} closed without a disconnect packet: {} (encrypted={}, cookieRequested={}, compressed={})",
+              localAddress,
+              details.reason().getString(),
+              encrypted,
+              cookieRequested,
+              compressed);
+    }
   }
 
   @Override

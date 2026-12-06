@@ -38,6 +38,15 @@ jobs:
           for log in build/run/clientGameTest/dedicated-server-*/server.log; do
             if [[ -f "$log" ]]; then tail -n 120 "$log"; fi
           done
+      - name: upload GameTest failure logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gametest-logs
+          path: |
+            build/run/clientGameTest/logs/latest.log
+            build/run/clientGameTest/dedicated-server-*/server.log
+          if-no-files-found: ignore
       - name: upload GameTest screenshots
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
