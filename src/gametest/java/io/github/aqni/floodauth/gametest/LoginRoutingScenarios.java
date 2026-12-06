@@ -107,11 +107,10 @@ record LoginRoutingScenarios(
     }
   }
 
-  void verifyJavaAccount(LinkApiFixture links, RegistryAccess registries) {
+  void verifyJavaAccount(RegistryAccess registries) {
     int deviceCodesBeforeJava = oauth.deviceCodeRequests();
     int sessionChecks = oauth.sessionChecks();
-    links.body = "{}";
-    server.invalidateXuidCache();
+    oauth.xboxUser(LinkApiFixture.XUID);
     oauth.authorize();
     for (boolean transferred : new boolean[] {false, true}) {
       try (var account = LoginProbe.javaAccount(online, transferred, oauth::joinJava, null)) {

@@ -94,12 +94,6 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
     });
   }
 
-  private static Object field(Object owner, String name) throws ReflectiveOperationException {
-    var field = owner.getClass().getDeclaredField(name);
-    field.setAccessible(true);
-    return field.get(owner);
-  }
-
   private void handle(MinecraftServer server, LoginTicket tickets, HttpExchange exchange)
       throws java.io.IOException {
     try {
@@ -117,26 +111,6 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
                         .profileResolver()
                         .fetchById(UUID.fromString(input))
                         .orElse(null));
-            case "/invalidate-xuid-cache" -> {
-              ((com.google.common.cache.Cache<?, ?>)
-                      field(server.services().profileResolver(), "floodauth$profileCacheByXuid"))
-                  .invalidateAll();
-              yield "";
-            }
-            case "/require-link" -> {
-              var linking =
-                  ((io.github.aqni.floodauth.mixin.FloodgateAccess)
-                          org.geysermc.floodgate.api.FloodgateApi.getInstance())
-                      .config()
-                      .getPlayerLink();
-              var required = linking.getClass().getDeclaredField("requireLink");
-              required.setAccessible(true);
-              required.setBoolean(linking, Boolean.parseBoolean(input));
-              ((com.google.common.cache.Cache<?, ?>)
-                      field(server.services().profileResolver(), "floodauth$profileCacheByXuid"))
-                  .invalidateAll();
-              yield "";
-            }
             case "/floodgate-player-count" ->
                 server
                     .submit(() ->
@@ -161,22 +135,21 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
               yield "";
             }
             case "/ticket" -> {
-              boolean named = !input.matches("[0-9]+");
-              long xuid = named ? LinkApiFixture.XUID : Long.parseLong(input);
-              check(
-                  xuid == LinkApiFixture.XUID || xuid >= 50 && xuid <= 57,
-                  "Unknown fixture identity");
+              var ticket = JSON.fromJson(input, LoginObservations.TicketRequest.class);
+              long xuid = ticket.xuid();
+              check(xuid >= 42 && xuid <= 57, "Unknown fixture identity");
               yield server
                   .submit(() -> {
                     var profile =
-                        new com.mojang.authlib.GameProfile(new UUID(0, xuid), ".MockXbox");
+                        new com.mojang.authlib.GameProfile(
+                            new UUID(0, xuid), "." + ticket.gamertag());
                     server
                         .getPlayerList()
                         .getWhiteList()
                         .add(new UserWhiteListEntry(new NameAndId(profile)));
                     try {
                       return Base64.getEncoder()
-                          .encodeToString(tickets.sign(new Xuid(xuid), named ? input : "MockXbox"));
+                          .encodeToString(tickets.sign(new Xuid(xuid), ticket.gamertag()));
                     } catch (java.security.GeneralSecurityException | java.io.IOException error) {
                       throw new java.util.concurrent.CompletionException(error);
                     }

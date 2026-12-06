@@ -1,0 +1,11 @@
+config-version: 3
+key-file-name: key.pem
+username-prefix: "."
+replace-spaces: true
+default-locale: en_US
+player-link:
+  enabled: true
+  require-link: true
+  enable-global-linking: true
+metrics:
+  enabled: false

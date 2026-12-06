@@ -53,14 +53,19 @@ public final class OAuthFixture implements AutoCloseable {
                     """
                     {"NotAfter":"2099-01-01T00:00:00Z","Token":"test-xsts-token","DisplayClaims":{"xui":[{"uhs":"999"}]}}
                     """)));
+    xboxUser(LinkApiFixture.XUID);
+  }
+
+  void xboxUser(long xuid) {
     server.stubFor(
         get("/users/me/profile/settings?settings=Gamertag")
             .withHeader("Authorization", equalTo("XBL3.0 x=999;test-xsts-token"))
             .willReturn(
                 okJson(
                     """
-                    {"profileUsers":[{"id":"42","settings":[{"id":"Gamertag","value":"MockXbox"}]}]}
-                    """)));
+                    {"profileUsers":[{"id":"%d","settings":[{"id":"Gamertag","value":"MockXbox"}]}]}
+                    """
+                        .formatted(xuid))));
   }
 
   public String baseUrl() {

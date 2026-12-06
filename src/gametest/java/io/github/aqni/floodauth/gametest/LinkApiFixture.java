@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 /** Local linking responses for synthetic XUIDs; transport is redirected by the test Mixin. */
 public final class LinkApiFixture implements AutoCloseable {
   public static final long XUID = 42;
+  public static final long LINKED_XUID = 43;
   public static final GameProfile LINKED =
       new GameProfile(
           UUID.fromString("12345678-1234-4234-8234-123456789abc"),
@@ -21,7 +22,9 @@ public final class LinkApiFixture implements AutoCloseable {
       new GameProfile(UUID.fromString("22345678-1234-4234-8234-123456789abc"), "FallbackJava");
   private final HttpServer server;
   public final AtomicInteger requests = new AtomicInteger();
-  public volatile String body = "{}";
+  private final java.util.Map<Long, GameProfile> accounts =
+      new java.util.concurrent.ConcurrentHashMap<>();
+  private volatile long pausedXuid;
   public volatile CountDownLatch requestStarted;
   private volatile CountDownLatch responseRelease;
 
@@ -32,11 +35,21 @@ public final class LinkApiFixture implements AutoCloseable {
       throw new java.io.UncheckedIOException(error);
     }
     server.createContext(
-        "/link",
+        "/link/",
         exchange -> {
           requests.incrementAndGet();
+          long xuid =
+              Long.parseLong(exchange.getRequestURI().getPath().substring("/link/".length()));
+          var profile = accounts.get(xuid);
+          String body =
+              profile == null
+                  ? "{}"
+                  : """
+                  {"java_name":"%s","java_id":"%s","bedrock_id":%d}
+                  """
+                      .formatted(profile.name(), profile.id(), xuid);
           byte[] response = body.getBytes(StandardCharsets.UTF_8);
-          CountDownLatch gate = responseRelease;
+          CountDownLatch gate = xuid == pausedXuid ? responseRelease : null;
           exchange.getResponseHeaders().set("Content-Type", "application/json");
           exchange.sendResponseHeaders(200, gate == null ? response.length : 0);
           try (var output = exchange.getResponseBody()) {
@@ -63,25 +76,19 @@ public final class LinkApiFixture implements AutoCloseable {
   }
 
   public String url() {
-    return "http://127.0.0.1:" + server.getAddress().getPort() + "/link";
+    return "http://127.0.0.1:" + server.getAddress().getPort() + "/link/";
   }
 
-  public void linked() {
-    linked(LINKED);
+  public void link(long xuid, GameProfile profile) {
+    accounts.put(xuid, profile);
   }
 
-  public void linked(GameProfile profile) {
-    body =
-        "{\"java_name\":\""
-            + profile.name()
-            + "\",\"java_id\":\""
-            + profile.id()
-            + "\",\"bedrock_id\":"
-            + XUID
-            + "}";
+  public void unlink(long xuid) {
+    accounts.remove(xuid);
   }
 
-  public void pause() {
+  public void pause(long xuid) {
+    pausedXuid = xuid;
     requestStarted = new CountDownLatch(1);
     responseRelease = new CountDownLatch(1);
   }

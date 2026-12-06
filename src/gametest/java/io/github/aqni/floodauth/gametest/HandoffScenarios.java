@@ -71,8 +71,8 @@ record HandoffScenarios(
   RegistryAccess enterWithLinkedAccount() {
     // Resolve the linked account inside the real authentication connection, not by seeding a
     // ticket.
-    links.linked();
-    server.invalidateXuidCache();
+    links.link(LinkApiFixture.LINKED_XUID, LINKED);
+    oauth.xboxUser(LinkApiFixture.LINKED_XUID);
     int beforeLinked = LoginObservations.profiles.size();
     int requestsBeforeLinked = links.requests.get();
     connect(context, null);
@@ -96,34 +96,27 @@ record HandoffScenarios(
     return registries;
   }
 
-  void refreshLinkOnRedemption() {
-    // Invalidating the cache refreshes linking without another OAuth flow.
-    byte[] reusable = server.ticket();
-    links.body = "{}";
-    server.invalidateXuidCache();
-    try (var unlinked = new LoginProbe(reusable)) {
-      unlinked.awaitProfile(context);
-      check(unlinked.profile.equals(FINAL), "C2 did not resolve the current unlinked profile");
-    }
-    links.linked();
-    server.invalidateXuidCache();
-    try (var relinked = new LoginProbe(reusable)) {
-      relinked.awaitProfile(context);
-      check(
-          relinked.profile.equals(LINKED), "Reused XUID ticket retained a stale identity snapshot");
+  void linkBeforeRedemption() {
+    long xuid = 44;
+    byte[] ticket = server.ticket(xuid);
+    links.link(xuid, LINKED);
+    try (var restored = new LoginProbe(ticket)) {
+      restored.awaitProfile(context);
+      check(restored.profile.equals(LINKED), "C2 ignored a link created after ticket issuance");
     }
   }
 
   void discardLateIdentity() {
     // Neither disconnect nor the C2 deadline may admit a late resolved profile.
     for (boolean expire : new boolean[] {false, true}) {
-      server.invalidateXuidCache();
+      long xuid = expire ? 46 : 45;
       int packetsBeforeCancel = LoginObservations.packets.size();
       int profilesBeforeCancel = LoginObservations.profiles.size();
       int operationsBeforeCancel = server.state().operations().size();
-      links.pause();
+      links.link(xuid, LINKED);
+      links.pause(xuid);
       try {
-        connect(context, new TransferState(handoff(server.ticket()), Map.of(), false));
+        connect(context, new TransferState(handoff(server.ticket(xuid)), Map.of(), false));
         context.waitFor(c -> links.requestStarted.getCount() == 0, 200);
         server.watchLookup();
         if (expire) {
@@ -154,7 +147,7 @@ record HandoffScenarios(
 
   void verifyDuplicateAdmission(RegistryAccess registries) {
     // Snapshot came from the real public PlayerLink API, with a local synthetic linked account.
-    byte[] linkedCredential = server.ticket();
+    byte[] linkedCredential = server.ticket(LinkApiFixture.LINKED_XUID);
     try (var first = new LoginProbe(linkedCredential);
         var second = new LoginProbe(linkedCredential)) {
       context.waitFor(

@@ -25,6 +25,8 @@ public final class LoginObservations {
   public static final GameProfile FINAL =
       new GameProfile(UUID.fromString("00000000-0000-0000-0000-00000000002a"), ".MockXbox");
 
+  public record TicketRequest(long xuid, String gamertag) {}
+
   public record Operation(String name, UUID uuid) {}
 
   public record ServerState(
