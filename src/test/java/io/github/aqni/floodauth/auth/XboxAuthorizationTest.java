@@ -49,12 +49,7 @@ class XboxAuthorizationTest {
                 .http2PlainDisabled(true));
     mock.start();
     client =
-        new XboxAuthorization(
-            CLIENT_ID,
-            new XboxAuthorization.Endpoints(
-                uri("devicecode"), uri("token"), uri("user"), uri("xsts"), uri("profile")),
-            clock::get,
-            Duration.ofSeconds(2));
+        new XboxAuthorization(CLIENT_ID, this::localEndpoint, clock::get, Duration.ofSeconds(2));
 
     mock.stubFor(
         post("/devicecode")
@@ -65,17 +60,22 @@ class XboxAuthorizationTest {
                      "verification_uri":"https://microsoft.com/devicelogin","expires_in":600,"interval":5}
                     """)));
     tokenError("authorization_pending");
-    mock.stubFor(post("/user").willReturn(okJson("{\"Token\":\"user-token\"}")));
+    mock.stubFor(
+        post("/user")
+            .willReturn(
+                okJson(
+                    "{\"NotAfter\":\"2099-01-01T00:00:00Z\",\"DisplayClaims\":{\"xui\":[{\"uhs\":\"999\"}]},\"Token\":\"user-token\"}")));
     mock.stubFor(
         post("/xsts")
             .willReturn(
                 okJson(
                     """
-                    {"Token":"xsts-token","DisplayClaims":{"xui":[{"uhs":"999","xid":"42"}]}}
+                    {"NotAfter":"2099-01-01T00:00:00Z","Token":"xsts-token","DisplayClaims":{"xui":[{"uhs":"999","xid":"42"}]}}
                     """)));
     mock.stubFor(
         get("/profile")
             .withHeader("Authorization", equalTo("XBL3.0 x=999;xsts-token"))
+            .withHeader("x-xbl-contract-version", equalTo("3"))
             .willReturn(
                 okJson(
                     """
@@ -113,9 +113,7 @@ class XboxAuthorizationTest {
 
   @Test
   void rejectsNonPositiveRequestTimeouts() {
-    var endpoints =
-        new XboxAuthorization.Endpoints(
-            uri("devicecode"), uri("token"), uri("user"), uri("xsts"), uri("profile"));
+    java.util.function.UnaryOperator<URI> endpoints = this::localEndpoint;
     assertThrows(
         IllegalArgumentException.class,
         () -> new XboxAuthorization(CLIENT_ID, endpoints, clock::get, Duration.ZERO));
@@ -644,14 +642,18 @@ class XboxAuthorizationTest {
           post("/user")
               .withRequestBody(
                   matchingJsonPath("$.Properties.RpsTicket", equalTo("d=access-" + suffix)))
-              .willReturn(okJson("{\"Token\":\"user-" + suffix + "\"}")));
+              .willReturn(
+                  okJson(
+                      "{\"NotAfter\":\"2099-01-01T00:00:00Z\",\"DisplayClaims\":{\"xui\":[{\"uhs\":\"999\"}]},\"Token\":\"user-"
+                          + suffix
+                          + "\"}")));
       mock.stubFor(
           post("/xsts")
               .withRequestBody(
                   matchingJsonPath("$.Properties.UserTokens[0]", equalTo("user-" + suffix)))
               .willReturn(
                   okJson(
-                      "{\"Token\":\"xsts-"
+                      "{\"NotAfter\":\"2099-01-01T00:00:00Z\",\"Token\":\"xsts-"
                           + suffix
                           + "\",\"DisplayClaims\":{\"xui\":[{\"uhs\":\"hash-"
                           + suffix
@@ -712,7 +714,7 @@ class XboxAuthorizationTest {
               .willReturn(
                   okJson(
                       """
-                      {"Token":"xsts-token","DisplayClaims":{"xui":[{"uhs":"999","xid":"%s"}]}}
+                      {"NotAfter":"2099-01-01T00:00:00Z","Token":"xsts-token","DisplayClaims":{"xui":[{"uhs":"999","xid":"%s"}]}}
                       """
                           .formatted(xuid))));
       mock.stubFor(
@@ -739,7 +741,7 @@ class XboxAuthorizationTest {
                 .willReturn(
                     okJson(
                         """
-                        {"Token":"xsts-token","DisplayClaims":{"xui":[{"uhs":"999","xid":"%s"}]}}
+                        {"NotAfter":"2099-01-01T00:00:00Z","Token":"xsts-token","DisplayClaims":{"xui":[{"uhs":"999","xid":"%s"}]}}
                         """
                             .formatted(claim ? value : "42"))));
         mock.stubFor(
@@ -845,8 +847,19 @@ class XboxAuthorizationTest {
     clock.addAndGet(Duration.ofSeconds(seconds).toNanos());
   }
 
-  private URI uri(String path) {
-    return URI.create(mock.baseUrl() + "/" + path);
+  private URI localEndpoint(URI service) {
+    var path =
+        switch (service.toString()) {
+          case "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode" ->
+              "/devicecode";
+          case "https://login.microsoftonline.com/consumers/oauth2/v2.0/token" -> "/token";
+          case "https://user.auth.xboxlive.com/user/authenticate" -> "/user";
+          case "https://xsts.auth.xboxlive.com/xsts/authorize" -> "/xsts";
+          case "https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag" ->
+              "/profile";
+          default -> throw new AssertionError("Unexpected authentication endpoint");
+        };
+    return URI.create(mock.baseUrl() + path);
   }
 
   private void authorize(String scope) {

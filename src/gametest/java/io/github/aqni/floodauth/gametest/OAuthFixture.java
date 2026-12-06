@@ -33,21 +33,23 @@ public final class OAuthFixture implements AutoCloseable {
     deviceCodeLifetime(600);
     tokenError("authorization_pending");
     server.stubFor(
-        post("/user")
+        post("/user/authenticate")
             .withRequestBody(
                 matchingJsonPath("$.Properties.RpsTicket", equalTo("d=test-access-token")))
-            .willReturn(okJson("{\"Token\":\"test-user-token\"}")));
+            .willReturn(
+                okJson(
+                    "{\"NotAfter\":\"2099-01-01T00:00:00Z\",\"DisplayClaims\":{\"xui\":[{\"uhs\":\"999\"}]},\"Token\":\"test-user-token\"}")));
     server.stubFor(
-        post("/xsts")
+        post("/xsts/authorize")
             .withRequestBody(
                 matchingJsonPath("$.Properties.UserTokens[0]", equalTo("test-user-token")))
             .willReturn(
                 okJson(
                     """
-                    {"Token":"test-xsts-token","DisplayClaims":{"xui":[{"uhs":"999","xid":"42"}]}}
+                    {"NotAfter":"2099-01-01T00:00:00Z","Token":"test-xsts-token","DisplayClaims":{"xui":[{"uhs":"999"}]}}
                     """)));
     server.stubFor(
-        get("/profile")
+        get("/users/me/profile/settings?settings=Gamertag")
             .withHeader("Authorization", equalTo("XBL3.0 x=999;test-xsts-token"))
             .willReturn(
                 okJson(
@@ -92,7 +94,7 @@ public final class OAuthFixture implements AutoCloseable {
 
   void deviceCodeLifetime(int seconds) {
     server.stubFor(
-        post("/devicecode")
+        post("/consumers/oauth2/v2.0/devicecode")
             .withRequestBody(containing("scope=XboxLive.signin"))
             .willReturn(
                 okJson(
@@ -135,12 +137,12 @@ public final class OAuthFixture implements AutoCloseable {
   }
 
   void tokenUnavailable() {
-    server.stubFor(post("/token").willReturn(aResponse().withStatus(503)));
+    server.stubFor(post("/consumers/oauth2/v2.0/token").willReturn(aResponse().withStatus(503)));
   }
 
   public void tokenError(String error) {
     server.stubFor(
-        post("/token")
+        post("/consumers/oauth2/v2.0/token")
             .willReturn(
                 aResponse()
                     .withStatus(400)
@@ -154,7 +156,7 @@ public final class OAuthFixture implements AutoCloseable {
 
   public void authorize(int delayMs) {
     server.stubFor(
-        post("/token")
+        post("/consumers/oauth2/v2.0/token")
             .withRequestBody(containing("grant_type="))
             .withRequestBody(containing("device_code=test-device-secret"))
             .willReturn(
@@ -166,15 +168,17 @@ public final class OAuthFixture implements AutoCloseable {
   }
 
   public int tokenRequests() {
-    return server.findAll(postRequestedFor(urlEqualTo("/token"))).size();
+    return server.findAll(postRequestedFor(urlEqualTo("/consumers/oauth2/v2.0/token"))).size();
   }
 
   public int deviceCodeRequests() {
-    return server.findAll(postRequestedFor(urlEqualTo("/devicecode"))).size();
+    return server.findAll(postRequestedFor(urlEqualTo("/consumers/oauth2/v2.0/devicecode"))).size();
   }
 
   public int profileRequests() {
-    return server.findAll(getRequestedFor(urlEqualTo("/profile"))).size();
+    return server
+        .findAll(getRequestedFor(urlEqualTo("/users/me/profile/settings?settings=Gamertag")))
+        .size();
   }
 
   @Override

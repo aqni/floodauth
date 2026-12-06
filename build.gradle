@@ -75,6 +75,8 @@ def gametestJar = tasks.register('gametestJar', Jar) {
 }
 
 configurations {
+	xboxLibraries
+	implementation.extendsFrom xboxLibraries
 	gametestLibraries
 	testImplementation.extendsFrom gametestLibraries
 	gametestImplementation.extendsFrom gametestLibraries
@@ -90,6 +92,16 @@ dependencies {
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"
 	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
 	implementation fabricApi.module('fabric-networking-api-v1', project.fabric_api_version)
+
+	xboxLibraries('net.raphimc:MinecraftAuth:5.0.2') {
+		// Minecraft supplies Gson on the server classpath.
+		exclude group: 'com.google.code.gson', module: 'gson'
+	}
+
+	// Loom nests direct dependencies only.
+	def commonsVersion = '1.9.2'
+	xboxLibraries "net.lenni0451.commons:httpclient:${commonsVersion}"
+	xboxLibraries "net.lenni0451.commons:gson:${commonsVersion}"
 
 	compileOnly "org.geysermc.floodgate:api:${project.floodgate_api_version}"
 	// Reuse installed identity/configuration/skin utilities; nothing is bundled.
@@ -107,6 +119,7 @@ dependencies {
 	fabricInstaller 'net.fabricmc:fabric-installer:1.1.2'
 }
 
+loom.nestJars(tasks.named('jar'), configurations.xboxLibraries)
 loom.nestJars(gametestJar, configurations.gametestLibraries)
 
 def installGameTestServer = tasks.register('installGameTestServer', JavaExec) {

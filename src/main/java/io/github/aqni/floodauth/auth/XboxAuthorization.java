@@ -7,10 +7,22 @@ import module java.base;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import io.github.aqni.floodauth.auth.XboxHttp.Response;
+import net.lenni0451.commons.gson.elements.GsonObject;
+import net.lenni0451.commons.httpclient.content.impl.URLEncodedFormContent;
+import net.lenni0451.commons.httpclient.requests.impl.PostRequest;
+import net.raphimc.minecraftauth.msa.data.MsaConstants;
+import net.raphimc.minecraftauth.msa.data.MsaEnvironment;
+import net.raphimc.minecraftauth.msa.model.MsaApplicationConfig;
+import net.raphimc.minecraftauth.msa.model.MsaToken;
+import net.raphimc.minecraftauth.msa.request.MsaDeviceCodeRequest;
+import net.raphimc.minecraftauth.xbl.data.XblConstants;
+import net.raphimc.minecraftauth.xbl.request.XblUserAuthenticateRequest;
+import net.raphimc.minecraftauth.xbl.request.XblUserProfileSettingsRequest;
+import net.raphimc.minecraftauth.xbl.request.XblXstsAuthorizeRequest;
 
 /** Bounded synchronous Xbox operations; callers choose the executor and own their results. */
 public final class XboxAuthorization {
-  public static final String SCOPE = "XboxLive.signin";
+  public static final String SCOPE = MsaConstants.SCOPE_NO_OFFLINE_ACCESS;
   private static final String GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
   private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(5);
   private static final Duration OPERATION_TIMEOUT = Duration.ofSeconds(10);
@@ -37,15 +49,8 @@ public final class XboxAuthorization {
           "server_error",
           "temporarily_unavailable");
 
-  public record Endpoints(URI deviceCode, URI token, URI userAuth, URI xsts, URI profile) {
-    public static Endpoints microsoft() {
-      return new Endpoints(
-          URI.create("https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode"),
-          URI.create("https://login.microsoftonline.com/consumers/oauth2/v2.0/token"),
-          URI.create("https://user.auth.xboxlive.com/user/authenticate"),
-          URI.create("https://xsts.auth.xboxlive.com/xsts/authorize"),
-          URI.create("https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag"));
-    }
+  static UnaryOperator<URI> microsoftEndpoints() {
+    return UnaryOperator.identity();
   }
 
   public record Prompt(String userCode, URI verificationUri) {}
@@ -123,21 +128,21 @@ public final class XboxAuthorization {
     }
   }
 
-  private final String clientId;
-  private final Endpoints endpoints;
+  private final MsaApplicationConfig application;
   private final LongSupplier clock;
   private final XboxHttp http;
 
   public XboxAuthorization(String clientId) {
-    this(clientId, Endpoints.microsoft(), System::nanoTime, REQUEST_TIMEOUT);
+    this(clientId, microsoftEndpoints(), System::nanoTime, REQUEST_TIMEOUT);
   }
 
   XboxAuthorization(
-      String clientId, Endpoints endpoints, LongSupplier clock, Duration requestTimeout) {
-    this.clientId = UUID.fromString(clientId).toString();
-    this.endpoints = endpoints;
+      String clientId, UnaryOperator<URI> endpoints, LongSupplier clock, Duration requestTimeout) {
+    application =
+        new MsaApplicationConfig(UUID.fromString(clientId).toString(), SCOPE)
+            .withEnvironment(MsaEnvironment.MICROSOFT_ONLINE_CONSUMERS);
     this.clock = clock;
-    http = new XboxHttp(clock, requestTimeout);
+    http = new XboxHttp(clock, requestTimeout, endpoints);
   }
 
   /**
@@ -150,15 +155,13 @@ public final class XboxAuthorization {
     long deadline = requestedAt + OPERATION_TIMEOUT.toNanos();
     var exchange = http.until(deadline);
     try {
-      var response =
-          exchange.postForm(
-              DEVICE_CODE, endpoints.deviceCode(), Map.of("client_id", clientId, "scope", SCOPE));
+      var response = exchange.send(DEVICE_CODE, new MsaDeviceCodeRequest(application));
       var json = response.requireSuccess();
-      String deviceCode = text(json, "device_code");
-      String userCode = text(json, "user_code");
+      String deviceCode = json.reqString("device_code");
+      String userCode = json.reqString("user_code");
       URI verificationUri = parseVerificationUri(json);
-      int expiresInSeconds = json.get("expires_in").getAsInt();
-      int intervalSeconds = json.has("interval") ? json.get("interval").getAsInt() : 5;
+      int expiresInSeconds = json.reqInt("expires_in");
+      int intervalSeconds = json.has("interval") ? json.reqInt("interval") : 5;
       if (expiresInSeconds < 1
           || expiresInSeconds > 3600
           || intervalSeconds < 1
@@ -175,6 +178,8 @@ public final class XboxAuthorization {
           clock.getAsLong() + intervalNanos,
           intervalNanos,
           clock);
+    } catch (MalformedURLException error) {
+      throw new IllegalStateException("Invalid authentication endpoint", error);
     } catch (RuntimeException error) {
       // Parsing errors may contain upstream field values, including device credentials.
       var safe =
@@ -205,17 +210,18 @@ public final class XboxAuthorization {
     try {
       Response response;
       try {
-        response =
-            exchange.postForm(
-                TOKEN,
-                endpoints.token(),
+        // The consumers v2 endpoint uses the full device-code grant URN.
+        var request = new PostRequest(application.getEnvironment().getTokenUrl());
+        request.setContent(
+            new URLEncodedFormContent(
                 Map.of(
                     "client_id",
-                    clientId,
+                    application.getClientId(),
                     "grant_type",
                     GRANT_TYPE,
                     "device_code",
-                    grant.deviceCode));
+                    grant.deviceCode)));
+        response = exchange.send(TOKEN, request);
       } catch (Failure error) {
         // Only failures of the token request can return a retry snapshot.
         exchange.ensureActive();
@@ -227,11 +233,13 @@ public final class XboxAuthorization {
         return handleTokenError(grant, response.body());
       }
       var token = response.requireSuccess();
-      if (!"Bearer".equalsIgnoreCase(text(token, "token_type"))
-          || !Set.of(text(token, "scope").split(" +")).equals(Set.of(SCOPE))) {
+      if (!"Bearer".equalsIgnoreCase(token.reqString("token_type"))
+          || !Set.of(token.reqString("scope").split(" +")).equals(Set.of(SCOPE))) {
         throw failure("Unexpected Microsoft token permissions");
       }
-      return fetchAccount(exchange, text(token, "access_token"));
+      return fetchAccount(exchange, token.reqString("access_token"));
+    } catch (MalformedURLException error) {
+      throw new IllegalStateException("Invalid authentication endpoint", error);
     } catch (RuntimeException error) {
       var safe =
           error instanceof Failure failure ? failure : failure("Invalid authentication response");
@@ -245,8 +253,8 @@ public final class XboxAuthorization {
     }
   }
 
-  private Waiting handleTokenError(DeviceGrant grant, JsonObject response) {
-    String error = text(response, "error");
+  private Waiting handleTokenError(DeviceGrant grant, GsonObject response) {
+    String error = response.reqString("error");
     if (error.equals("authorization_pending") || error.equals("slow_down")) {
       long interval =
           grant.intervalNanos + (error.equals("slow_down") ? Duration.ofSeconds(5).toNanos() : 0);
@@ -298,31 +306,29 @@ public final class XboxAuthorization {
   }
 
   private Issued fetchAccount(XboxHttp.Exchange exchange, String accessToken)
-      throws InterruptedException {
-    var properties = new JsonObject();
-    properties.addProperty("AuthMethod", "RPS");
-    properties.addProperty("SiteName", "user.auth.xboxlive.com");
-    properties.addProperty("RpsTicket", "d=" + accessToken);
-    var user =
-        exchange.postXbox(
-            USER_AUTH, endpoints.userAuth(), authBody(properties, "http://auth.xboxlive.com"));
-
-    var xstsProperties = new JsonObject();
-    xstsProperties.addProperty("SandboxId", "RETAIL");
-    var tokens = new JsonArray();
-    tokens.add(text(user, "Token"));
-    xstsProperties.add("UserTokens", tokens);
-    var xsts =
-        exchange.postXbox(XSTS, endpoints.xsts(), authBody(xstsProperties, "http://xboxlive.com"));
-
-    var claims =
-        xsts.getAsJsonObject("DisplayClaims").getAsJsonArray("xui").get(0).getAsJsonObject();
-    String authorization = "XBL3.0 x=" + text(claims, "uhs") + ";" + text(xsts, "Token");
-    return parseAccount(exchange.getProfile(endpoints.profile(), authorization), claims);
+      throws InterruptedException, MalformedURLException {
+    // Used immediately, without caching or refreshing the Microsoft token.
+    var userRequest =
+        new XblUserAuthenticateRequest(application, new MsaToken(0, accessToken, null));
+    var user = exchange.send(USER_AUTH, userRequest).decode(userRequest);
+    var xstsRequest =
+        new XblXstsAuthorizeRequest(null, user, null, XblConstants.XBL_XSTS_RELYING_PARTY);
+    var response = exchange.send(XSTS, xstsRequest);
+    var xsts = response.decode(xstsRequest);
+    // The SDK's XSTS model omits the optional XUID used to verify the self profile.
+    var claims = response.body().reqObject("DisplayClaims").reqArray("xui").getObject(0);
+    var claimedXuid = claims.has("xid") ? Xuid.parse(claims.reqString("xid")) : null;
+    var profileRequest = new XblUserProfileSettingsRequest(xsts, "me", "Gamertag");
+    var profile = exchange.send(PROFILE, profileRequest).decode(profileRequest);
+    var xuid = Xuid.parse(profile.getId());
+    if (claimedXuid != null && !claimedXuid.equals(xuid)) throw failure("Xbox identity mismatch");
+    var gamertag = profile.getSettings().get("Gamertag");
+    if (gamertag == null) throw failure("Xbox Gamertag is missing");
+    return new Issued(xuid, gamertag);
   }
 
-  private static URI parseVerificationUri(JsonObject response) {
-    URI uri = URI.create(text(response, "verification_uri"));
+  private static URI parseVerificationUri(GsonObject response) {
+    URI uri = URI.create(response.reqString("verification_uri"));
     if (!"https".equals(uri.getScheme())
         || uri.getUserInfo() != null
         || uri.getFragment() != null
@@ -330,50 +336,6 @@ public final class XboxAuthorization {
       throw failure("Invalid Microsoft verification URL");
     }
     return uri;
-  }
-
-  private static Issued parseAccount(JsonObject response, JsonObject claims) {
-    var profiles = response.getAsJsonArray("profileUsers");
-    if (profiles.size() != 1) {
-      throw failure("Invalid Xbox self profile");
-    }
-    var profile = profiles.get(0).getAsJsonObject();
-    var xuid = Xuid.parse(text(profile, "id"));
-    if (claims.has("xid") && !Xuid.parse(text(claims, "xid")).equals(xuid)) {
-      throw failure("Xbox identity mismatch");
-    }
-
-    String gamertag = null;
-    for (var setting : profile.getAsJsonArray("settings")) {
-      var entry = setting.getAsJsonObject();
-      if ("Gamertag".equals(text(entry, "id"))) {
-        if (gamertag != null) {
-          throw failure("Invalid Xbox self profile");
-        }
-        gamertag = text(entry, "value");
-      }
-    }
-    if (gamertag == null) {
-      throw failure("Xbox Gamertag is missing");
-    }
-    return new Issued(xuid, gamertag);
-  }
-
-  private static JsonObject authBody(JsonObject properties, String relyingParty) {
-    var body = new JsonObject();
-    body.add("Properties", properties);
-    body.addProperty("RelyingParty", relyingParty);
-    body.addProperty("TokenType", "JWT");
-    return body;
-  }
-
-  private static String text(JsonObject json, String key) {
-    if (!json.has(key)
-        || !json.get(key).isJsonPrimitive()
-        || !json.get(key).getAsJsonPrimitive().isString()) {
-      throw failure("Invalid authentication response");
-    }
-    return json.get(key).getAsString();
   }
 
   static Failure failure(String message) {

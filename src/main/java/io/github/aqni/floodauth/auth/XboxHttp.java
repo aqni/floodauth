@@ -9,6 +9,9 @@ import module java.net.http;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import io.github.aqni.floodauth.auth.XboxAuthorization.Failure;
+import net.lenni0451.commons.gson.elements.GsonObject;
+import net.lenni0451.commons.httpclient.requests.HttpContentRequest;
+import net.raphimc.minecraftauth.util.http.responsehandler.JsonHttpResponseHandler;
 
 /** Each exchange shares a single deadline across all of its HTTP requests. */
 final class XboxHttp {
@@ -26,9 +29,22 @@ final class XboxHttp {
     }
   }
 
-  record Response(int status, JsonObject body) {
-    JsonObject requireSuccess() {
-      if (status < 200 || status >= 300)
+  record Response(net.lenni0451.commons.httpclient.HttpResponse raw, GsonObject body) {
+    int status() {
+      return raw.getStatusCode();
+    }
+
+    <T> T decode(JsonHttpResponseHandler<T> handler) {
+      var json = requireSuccess();
+      try {
+        return handler.handle(raw, json);
+      } catch (IOException error) {
+        throw failure("Invalid authentication response");
+      }
+    }
+
+    GsonObject requireSuccess() {
+      if (status() < 200 || status() >= 300)
         throw failure("Authentication service rejected the request");
       return body;
     }
@@ -38,7 +54,10 @@ final class XboxHttp {
   private final Duration requestTimeout;
   private final HttpClient http;
 
-  XboxHttp(LongSupplier clock, Duration requestTimeout) {
+  private final UnaryOperator<URI> endpoints;
+
+  XboxHttp(LongSupplier clock, Duration requestTimeout, UnaryOperator<URI> endpoints) {
+    this.endpoints = endpoints;
     this.clock = clock;
     if (!requestTimeout.isPositive()) {
       throw new IllegalArgumentException("requestTimeout must be positive");
@@ -77,35 +96,9 @@ final class XboxHttp {
       }
     }
 
-    Response postForm(Stage stage, URI uri, Map<String, String> fields)
+    // Run SDK requests on the interruptible JDK transport under the shared deadline.
+    Response send(Stage stage, net.lenni0451.commons.httpclient.requests.HttpRequest sdk)
         throws InterruptedException {
-      return send(
-          stage,
-          HttpRequest.newBuilder(uri)
-              .header("Content-Type", "application/x-www-form-urlencoded")
-              .POST(HttpRequest.BodyPublishers.ofString(form(fields))));
-    }
-
-    JsonObject postXbox(Stage stage, URI uri, JsonObject body) throws InterruptedException {
-      return send(
-              stage,
-              HttpRequest.newBuilder(uri)
-                  .header("Content-Type", "application/json")
-                  .header("x-xbl-contract-version", "1")
-                  .POST(HttpRequest.BodyPublishers.ofString(body.toString())))
-          .requireSuccess();
-    }
-
-    JsonObject getProfile(URI uri, String authorization) throws InterruptedException {
-      return send(
-              Stage.PROFILE,
-              HttpRequest.newBuilder(uri)
-                  .header("Authorization", authorization)
-                  .header("x-xbl-contract-version", "2"))
-          .requireSuccess();
-    }
-
-    private Response send(Stage stage, HttpRequest.Builder request) throws InterruptedException {
       lastStage = stage;
       successfulResponse = false;
       ensureActive();
@@ -114,16 +107,30 @@ final class XboxHttp {
         throw failure("Authentication operation timed out");
       }
 
-      request.timeout(Duration.ofNanos(remaining)).header("Accept", "application/json");
-
       try {
-        var response = http.send(request.build(), HttpResponse.BodyHandlers.ofString());
+        var uri = endpoints.apply(URI.create(sdk.getURL().toExternalForm()));
+        var request = HttpRequest.newBuilder(uri);
+        sdk.getHeaders()
+            .forEach((key, values) -> values.forEach(value -> request.header(key, value)));
+        var bodyPublisher = HttpRequest.BodyPublishers.noBody();
+        if (sdk instanceof HttpContentRequest post && post.hasContent()) {
+          var content = post.getContent();
+          request.header("Content-Type", content.getType().toString());
+          bodyPublisher = HttpRequest.BodyPublishers.ofByteArray(content.getAsBytes());
+        }
+        request
+            .timeout(Duration.ofNanos(remaining))
+            .header("Accept", "application/json")
+            .method(sdk.getMethod(), bodyPublisher);
+        var response = http.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
         ensureActive();
         int status = response.statusCode();
         boolean retryable = status == 429 || status >= 500;
         JsonObject body = null;
         try {
-          body = JsonParser.parseString(response.body()).getAsJsonObject();
+          body =
+              JsonParser.parseString(new String(response.body(), StandardCharsets.UTF_8))
+                  .getAsJsonObject();
         } catch (RuntimeException ignored) {
           // Never log parser exceptions: they may embed response bodies or credentials.
         }
@@ -161,7 +168,10 @@ final class XboxHttp {
         }
         if (body == null) throw failure("Invalid authentication response");
         successfulResponse = status >= 200 && status < 300;
-        return new Response(status, body);
+        return new Response(
+            new net.lenni0451.commons.httpclient.HttpResponse(
+                sdk.getURL(), status, response.body(), response.headers().map()),
+            new GsonObject(body));
       } catch (IOException error) {
         LOGGER.warn(
             "Authentication HTTP failure: stage={}, outcome=transport_error, exception={}",
@@ -212,15 +222,5 @@ final class XboxHttp {
         return 0;
       }
     }
-  }
-
-  private static String form(Map<String, String> values) {
-    return values.entrySet().stream()
-        .map(entry -> encode(entry.getKey()) + "=" + encode(entry.getValue()))
-        .collect(Collectors.joining("&"));
-  }
-
-  private static String encode(String value) {
-    return URLEncoder.encode(value, StandardCharsets.UTF_8);
   }
 }
