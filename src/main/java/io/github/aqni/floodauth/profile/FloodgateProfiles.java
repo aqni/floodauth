@@ -2,10 +2,15 @@ package io.github.aqni.floodauth.profile;
 
 import static io.github.aqni.floodauth.FloodAuthMod.LOGGER;
 
+import com.google.common.base.Ticker;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
 import com.mojang.authlib.GameProfile;
 import io.github.aqni.floodauth.auth.Xuid;
 import io.github.aqni.floodauth.mixin.FloodgateAccess;
 import io.github.aqni.floodauth.mixin.FloodgateModAccess;
+import java.time.Duration;
 import net.minecraft.server.players.ProfileResolver;
 import org.geysermc.floodgate.api.FloodgateApi;
 import org.geysermc.floodgate.core.addon.data.HandshakeDataImpl;
@@ -14,9 +19,36 @@ import org.geysermc.floodgate.core.util.LanguageManager;
 import org.geysermc.floodgate.mod.FloodgateMod;
 import org.geysermc.floodgate.util.BedrockData;
 
-/** Blocking identity and property resolution without Floodgate player registration. */
+/** Cached Xbox identities and properties for one vanilla profile resolver. */
 public final class FloodgateProfiles {
-  private FloodgateProfiles() {}
+  private record NameAndXuid(String name, Xuid xuid) {}
+
+  private static final Duration EXPIRE_AFTER_ACCESS = Duration.ofMinutes(10);
+  private final LoadingCache<NameAndXuid, ProfileResolution> profiles;
+
+  public FloodgateProfiles(ProfileResolver resolver, Ticker ticker) {
+    profiles =
+        CacheBuilder.newBuilder()
+            .expireAfterAccess(EXPIRE_AFTER_ACCESS)
+            .maximumSize(256)
+            .ticker(ticker)
+            .build(CacheLoader.from(key -> resolve(key.name(), key.xuid(), resolver)));
+  }
+
+  public ProfileResolution get(String name, Xuid xuid) {
+    var key = new NameAndXuid(name, xuid);
+    boolean cached = profiles.getIfPresent(key) != null;
+    var result = profiles.getUnchecked(key);
+    LOGGER.debug(
+        "Xbox profile resolution: xuid={}, cacheHit={}, expireAfterAccessSeconds={}, rejected={}",
+        xuid,
+        cached,
+        EXPIRE_AFTER_ACCESS.toSeconds(),
+        result instanceof ProfileResolution.Rejected);
+    // A player may link their account and retry immediately after rejection.
+    if (result instanceof ProfileResolution.Rejected) profiles.asMap().remove(key, result);
+    return result;
+  }
 
   public static ProfileResolution resolve(String gamertag, Xuid xuid, ProfileResolver resolver) {
     var api = FloodgateApi.getInstance();
