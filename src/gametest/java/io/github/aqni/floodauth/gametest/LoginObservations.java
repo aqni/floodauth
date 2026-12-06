@@ -32,7 +32,6 @@ public final class LoginObservations {
       int activeSessions,
       Map<UUID, String> players,
       boolean authenticationConfiguration,
-      boolean polling,
       boolean resolving,
       boolean queryObsolete,
       boolean resolutionHandled,

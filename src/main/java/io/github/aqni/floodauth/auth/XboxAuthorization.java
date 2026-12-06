@@ -42,56 +42,33 @@ public final class XboxAuthorization {
     return MinecraftAuth.createHttpClient("FloodAuth");
   }
 
-  public record Prompt(String userCode, URI verificationUri) {}
+  public record Prompt(String userCode, URI verificationUri, long expiresAtNanos) {}
 
-  /**
-   * Immutable authorization snapshot; exposes the prompt and remaining lifetime, never the device
-   * secret.
-   */
-  public static final class DeviceGrant implements PollResult {
-    private final Prompt prompt;
+  public record Issued(Xuid xuid, String gamertag) {}
+
+  /** One device authorization, owned by the thread running the login. */
+  final class DeviceGrant {
+    final Prompt prompt;
     private final String deviceCode;
-    private final long expiresAtNanos;
-    private final long nextCheckNanos;
-    private final long intervalNanos;
-    private final LongSupplier clock;
+    private long intervalNanos;
+    private long nextPollNanos;
 
-    private DeviceGrant(
-        Prompt prompt,
-        String deviceCode,
-        long expiresAtNanos,
-        long nextCheckNanos,
-        long intervalNanos,
-        LongSupplier clock) {
+    DeviceGrant(Prompt prompt, String deviceCode, long intervalNanos) {
       this.prompt = prompt;
       this.deviceCode = deviceCode;
-      this.expiresAtNanos = expiresAtNanos;
-      this.nextCheckNanos = nextCheckNanos;
-      this.intervalNanos = intervalNanos;
-      this.clock = clock;
+      reschedule(intervalNanos, intervalNanos);
     }
 
-    public Prompt prompt() {
-      return prompt;
+    long delayNanos() {
+      long now = clock.getAsLong();
+      return Math.min(nextPollNanos - now, prompt.expiresAtNanos() - now);
     }
 
-    public boolean pollDue() {
-      return clock.getAsLong() - nextCheckNanos >= 0;
-    }
-
-    public Duration remaining() {
-      return Duration.ofNanos(Math.max(0, expiresAtNanos - clock.getAsLong()));
-    }
-
-    @Override
-    public String toString() {
-      return "DeviceGrant[prompt=" + prompt + "]";
+    private void reschedule(long interval, long delay) {
+      intervalNanos = interval;
+      nextPollNanos = clock.getAsLong() + delay;
     }
   }
-
-  public sealed interface PollResult permits Issued, DeviceGrant {}
-
-  public record Issued(Xuid xuid, String gamertag) implements PollResult {}
 
   /** Only local messages are exposed to clients; raw responses and credentials are never logged. */
   public static final class Failure extends RuntimeException {
@@ -134,12 +111,20 @@ public final class XboxAuthorization {
     this.clients = clients;
   }
 
-  /**
-   * Requests a device code within the service operation limit.
-   *
-   * @throws InterruptedException if the caller interrupts this blocking operation
-   */
-  public DeviceGrant begin() throws InterruptedException {
+  /** Shows the device code once, then waits interruptibly for the verified Xbox identity. */
+  public Issued authorize(Consumer<Prompt> showPrompt) throws InterruptedException {
+    var grant = begin();
+    if (grant.prompt.expiresAtNanos() - clock.getAsLong() <= 0)
+      throw failure("Device code expired");
+    showPrompt.accept(grant.prompt);
+    while (true) {
+      TimeUnit.NANOSECONDS.sleep(grant.delayNanos());
+      var issued = poll(grant);
+      if (issued != null) return issued;
+    }
+  }
+
+  DeviceGrant begin() throws InterruptedException {
     long requestedAt = clock.getAsLong();
     long deadline = requestedAt + OPERATION_TIMEOUT.toNanos();
     var exchange = new Exchange(deadline);
@@ -161,12 +146,12 @@ public final class XboxAuthorization {
 
       long intervalNanos = Duration.ofSeconds(intervalSeconds).toNanos();
       return new DeviceGrant(
-          new Prompt(userCode, verificationUri),
+          new Prompt(
+              userCode,
+              verificationUri,
+              requestedAt + Duration.ofSeconds(expiresInSeconds).toNanos()),
           deviceCode,
-          requestedAt + Duration.ofSeconds(expiresInSeconds).toNanos(),
-          clock.getAsLong() + intervalNanos,
-          intervalNanos,
-          clock);
+          intervalNanos);
     } catch (MalformedURLException error) {
       throw new IllegalStateException("Invalid authentication endpoint", error);
     } catch (RuntimeException error) {
@@ -178,19 +163,14 @@ public final class XboxAuthorization {
     }
   }
 
-  /**
-   * Polls once after the scheduler observes {@link DeviceGrant#pollDue()}. A pending result carries
-   * the earliest time for the next poll.
-   *
-   * @throws InterruptedException if the caller interrupts this blocking operation
-   */
-  public PollResult poll(DeviceGrant grant) throws InterruptedException {
+  /** Returns null after scheduling the next attempt for a still-pending device grant. */
+  Issued poll(DeviceGrant grant) throws InterruptedException {
     long now = clock.getAsLong();
-    if (now - grant.expiresAtNanos >= 0) {
+    if (now - grant.prompt.expiresAtNanos() >= 0) {
       throw failure("Device code expired");
     }
 
-    long remaining = Math.min(grant.expiresAtNanos - now, OPERATION_TIMEOUT.toNanos());
+    long remaining = Math.min(grant.prompt.expiresAtNanos() - now, OPERATION_TIMEOUT.toNanos());
     var exchange = new Exchange(now + remaining);
     try {
       Response response;
@@ -208,17 +188,19 @@ public final class XboxAuthorization {
                     grant.deviceCode)));
         response = exchange.send("token", request);
       } catch (Failure error) {
-        // Only failures of the token request can return a retry snapshot.
+        // Only a failed token request can retry the device code.
         exchange.ensureActive();
         if (!error.retryable) throw error;
         long interval =
             Math.max(
                 grant.intervalNanos,
                 Math.min(grant.intervalNanos * 2, Duration.ofMinutes(1).toNanos()));
-        return pending(grant, interval, Math.max(interval, error.retryAfterNanos));
+        grant.reschedule(interval, Math.max(interval, error.retryAfterNanos));
+        return null;
       }
       if (response.status() == 400) {
-        return handleTokenError(grant, response);
+        handleTokenError(grant, response);
+        return null;
       }
       var token = response.requireSuccess();
       if (!"Bearer".equalsIgnoreCase(token.reqString("token_type"))
@@ -234,20 +216,20 @@ public final class XboxAuthorization {
       exchange.logInvalidResponse(safe.getMessage());
       throw safe;
     } finally {
-      if (clock.getAsLong() - grant.expiresAtNanos >= 0) {
+      if (clock.getAsLong() - grant.prompt.expiresAtNanos() >= 0) {
         throw failure("Device code expired");
       }
       exchange.ensureActive();
     }
   }
 
-  private DeviceGrant handleTokenError(DeviceGrant grant, Response response) {
+  private void handleTokenError(DeviceGrant grant, Response response) {
     String error = response.body().getString("error");
-    return switch (error) {
-      case "authorization_pending" -> pending(grant, grant.intervalNanos, grant.intervalNanos);
+    switch (error) {
+      case "authorization_pending" -> grant.reschedule(grant.intervalNanos, grant.intervalNanos);
       case "slow_down" -> {
         long interval = grant.intervalNanos + Duration.ofSeconds(5).toNanos();
-        yield pending(grant, interval, interval);
+        grant.reschedule(interval, interval);
       }
       case "authorization_declined", "access_denied" ->
           throw response.rejected(Level.INFO, "Authorization declined");
@@ -255,17 +237,7 @@ public final class XboxAuthorization {
       case "code_expired" -> throw response.rejected(Level.INFO, "Microsoft authorization failed");
       case null -> throw response.rejected(Level.WARN, "Invalid authentication response");
       default -> throw response.rejected(Level.WARN, "Microsoft authorization failed");
-    };
-  }
-
-  private DeviceGrant pending(DeviceGrant grant, long intervalNanos, long delayNanos) {
-    return new DeviceGrant(
-        grant.prompt(),
-        grant.deviceCode,
-        grant.expiresAtNanos,
-        clock.getAsLong() + delayNanos,
-        intervalNanos,
-        clock);
+    }
   }
 
   private Issued fetchAccount(Exchange exchange, String accessToken)

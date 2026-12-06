@@ -176,8 +176,8 @@ final class TestServer implements AutoCloseable {
     request("/expire-authentication", "");
   }
 
-  void deliverIssuedAfterExpiry() {
-    request("/deliver-issued-after-expiry", "");
+  void delayResultDelivery(int grantLifetimeSeconds) {
+    request("/delay-result-delivery", Integer.toString(grantLifetimeSeconds));
   }
 
   void expireNativeLogin() {

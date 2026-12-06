@@ -180,11 +180,12 @@ record AuthorizationScenarios(
 
     // HTTP remains pending while the server handles cancellation on its normal thread.
     oauth.authorize(1500);
+    int tokenRequestsBeforeCancel = oauth.tokenRequests();
     int profileRequestsBeforeCancel = oauth.profileRequests();
     int linksBeforeOAuthCancel = links.requests.get();
     connect(context, null);
     context.waitForScreen(DialogScreen.class);
-    server.waitFor(context, LoginObservations.ServerState::polling);
+    context.waitFor(c -> oauth.tokenRequests() > tokenRequestsBeforeCancel, 200);
     context.runOnClient(
         c -> check(click(c.gui.screen(), "Cancel"), "Missing HTTP cancellation button"));
     waitForRejection(context, "Authentication cancelled");
@@ -230,8 +231,8 @@ record AuthorizationScenarios(
     try (var delayed = new LoginProbe("DelayedIssued")) {
       delayed.awaitProfile(context);
       delayed.configure();
-      server.waitFor(context, LoginObservations.ServerState::polling);
-      server.deliverIssuedAfterExpiry();
+      delayed.await(context, () -> delayed.cancelAction != null);
+      server.delayResultDelivery(5);
       delayed.await(context, () -> delayed.transfer != null || delayed.rejection != null);
       check(
           delayed.transfer != null, "Issued identity was rechecked after successful authorization");

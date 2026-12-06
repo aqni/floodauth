@@ -2,24 +2,19 @@ package io.github.aqni.floodauth.gametest;
 
 import static io.github.aqni.floodauth.gametest.LoginObservations.check;
 
-import io.github.aqni.floodauth.auth.XboxAuthorization;
 import io.github.aqni.floodauth.protocol.AuthorizationTask;
 import io.github.aqni.floodauth.protocol.ConnectionContext;
 import io.github.aqni.floodauth.protocol.LoginFlow;
 import java.lang.ref.WeakReference;
-import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.network.Connection;
 import net.minecraft.server.MinecraftServer;
-import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.server.network.ServerConfigurationPacketListenerImpl;
 import net.minecraft.server.network.ServerLoginPacketListenerImpl;
 import org.geysermc.floodgate.api.FloodgateApi;
@@ -28,36 +23,6 @@ import org.geysermc.floodgate.api.FloodgateApi;
 final class ServerLoginProbe {
   private WeakReference<Connection> lastResolution;
   private boolean resolutionHandled;
-
-  static void deliverIssuedAfterExpiry(MinecraftServer server) {
-    try {
-      var listener =
-          server.getConnection().getConnections().stream()
-              .map(connection -> connection.getPacketListener())
-              .map(candidate ->
-                  candidate instanceof ServerCommonPacketListenerImpl common
-                      ? AuthorizationTask.get(common)
-                      : null)
-              .filter(Objects::nonNull)
-              .findFirst()
-              .orElseThrow();
-      var state = field(listener, "state");
-      var task = (Future<?>) component(state, "task");
-      var grant = (XboxAuthorization.DeviceGrant) component(state, "grant");
-      check(grant.remaining().compareTo(Duration.ofSeconds(5)) <= 0, "Expected a short test grant");
-      check(
-          task.get(5, TimeUnit.SECONDS) instanceof XboxAuthorization.Issued,
-          "Authorization did not finish before expiration");
-      // Hold result delivery on the server thread until this already successful grant expires.
-      Thread.sleep(grant.remaining().plusMillis(100));
-      check(grant.remaining().isZero(), "Grant did not expire before result delivery");
-    } catch (InterruptedException error) {
-      Thread.currentThread().interrupt();
-      throw new AssertionError("Interrupted delayed result delivery", error);
-    } catch (ReflectiveOperationException | ExecutionException | TimeoutException error) {
-      throw new AssertionError("Could not delay result delivery", error);
-    }
-  }
 
   static void expireNativeLogin(MinecraftServer server) {
     var listener =
@@ -117,13 +82,12 @@ final class ServerLoginProbe {
                 return activeState(login) ? new Pending(connection, false, phase(login)) : null;
               }
               if (listener instanceof ServerConfigurationPacketListenerImpl auth
-                  && AuthorizationTask.get(auth) != null
                   && activeState(auth)) {
                 check(
                     auth.getClass() == ServerConfigurationPacketListenerImpl.class,
                     "C1 Configuration listener was replaced by a subclass");
                 check(LoginFlow.get(auth) == null, "C1 authorization retained LoginFlow");
-                return new Pending(connection, true, phase(auth));
+                return new Pending(connection, true, "Authorizing");
               }
               return null;
             })
@@ -142,7 +106,6 @@ final class ServerLoginProbe {
         server.getPlayerList().getPlayers().stream()
             .collect(Collectors.toMap(p -> p.getUUID(), p -> p.getGameProfile().name())),
         sessions.stream().anyMatch(Pending::configuration),
-        sessions.stream().anyMatch(p -> p.phase().equals("POLLING")),
         sessions.stream().anyMatch(p -> p.phase().equals("RESOLVING")),
         obsolete(lastResolution),
         resolutionHandled,
@@ -188,55 +151,33 @@ final class ServerLoginProbe {
     return field.get(owner);
   }
 
-  private static Object component(Object record, String name) throws ReflectiveOperationException {
-    var accessor = record.getClass().getDeclaredMethod(name);
-    accessor.setAccessible(true);
-    return accessor.invoke(record);
-  }
-
-  private static String phase(Object owner) {
+  private static String phase(ServerLoginPacketListenerImpl login) {
     try {
-      if (owner == null) return "Native";
-      if (owner instanceof ServerConfigurationPacketListenerImpl configuration)
-        return phase(AuthorizationTask.get(configuration));
-      if (owner instanceof ServerLoginPacketListenerImpl login) {
-        var flow = LoginFlow.get(login);
-        if (flow == null) return "Native";
-        if (ConnectionContext.method(login) == ConnectionContext.Method.AUTHORIZATION)
-          return "Authorizing";
-        return field(login, "state").toString().equals("AUTHENTICATING")
-                && field(flow, "cookie") == null
-                && (long) field(flow, "deadline") != 0
-            ? "RESOLVING"
-            : "Native";
-      }
-      var name = field(owner, "state").getClass().getSimpleName();
-      return switch (name) {
-        case "Starting" -> "STARTING";
-        case "AwaitingPoll" -> "ACTIVE";
-        case "Polling" -> "POLLING";
-        default -> name;
-      };
+      var flow = LoginFlow.get(login);
+      if (flow == null) return "Native";
+      if (ConnectionContext.method(login) == ConnectionContext.Method.AUTHORIZATION)
+        return "Authorizing";
+      return field(login, "state").toString().equals("AUTHENTICATING")
+              && field(flow, "cookie") == null
+              && (long) field(flow, "deadline") != 0
+              && System.nanoTime() - (long) field(flow, "deadline") < 0
+          ? "RESOLVING"
+          : "Native";
+
     } catch (ReflectiveOperationException error) {
       throw new AssertionError(error);
     }
   }
 
   private static boolean activeState(Object owner) {
-    if (owner instanceof ServerConfigurationPacketListenerImpl configuration)
-      return activeState(AuthorizationTask.get(configuration));
-    String phase = phase(owner);
-    if (phase.equals("Authorizing")) return true;
-    if (!List.of("STARTING", "ACTIVE", "POLLING", "RESOLVING").contains(phase)) return false;
-    try {
-      var flow = owner instanceof ServerLoginPacketListenerImpl login ? LoginFlow.get(login) : null;
-      if (owner instanceof ServerLoginPacketListenerImpl && flow == null) return false;
-      long deadline = flow != null ? (long) field(flow, "deadline") : 0;
-      return owner instanceof ServerLoginPacketListenerImpl
-          ? System.nanoTime() - deadline < 0
-          : !(boolean) component(field(owner, "state"), "expired");
-    } catch (ReflectiveOperationException error) {
-      throw new AssertionError(error);
+    if (owner instanceof ServerConfigurationPacketListenerImpl configuration) {
+      var task = AuthorizationTask.get(configuration);
+      try {
+        return task != null && !((Future<?>) field(task, "authorization")).isDone();
+      } catch (ReflectiveOperationException error) {
+        throw new AssertionError(error);
+      }
     }
+    return owner instanceof ServerLoginPacketListenerImpl login && !phase(login).equals("Native");
   }
 }

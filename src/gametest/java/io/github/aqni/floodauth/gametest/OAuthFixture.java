@@ -10,10 +10,15 @@ public final class OAuthFixture implements AutoCloseable {
   public static final String CLIENT_ID = "12345678-1234-4234-8234-123456789abc";
   private static volatile String blockListUrl;
   final SkinApiFixture skins = new SkinApiFixture();
+  private final java.util.concurrent.atomic.AtomicInteger tokenRequests =
+      new java.util.concurrent.atomic.AtomicInteger();
   private final WireMockServer server =
       new WireMockServer(WireMockConfiguration.options().bindAddress("127.0.0.1").dynamicPort());
 
   public OAuthFixture() {
+    server.addMockServiceRequestListener((request, response) -> {
+      if (request.getUrl().equals("/consumers/oauth2/v2.0/token")) tokenRequests.incrementAndGet();
+    });
     server.start();
     server.stubFor(get("/blockedservers").willReturn(ok("")));
     blockListUrl = server.baseUrl() + "/blockedservers";
@@ -172,7 +177,7 @@ public final class OAuthFixture implements AutoCloseable {
   }
 
   public int tokenRequests() {
-    return server.findAll(postRequestedFor(urlEqualTo("/consumers/oauth2/v2.0/token"))).size();
+    return tokenRequests.get();
   }
 
   public int deviceCodeRequests() {

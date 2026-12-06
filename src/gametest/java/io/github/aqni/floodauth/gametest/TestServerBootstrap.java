@@ -163,9 +163,16 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
                     .get(5, TimeUnit.SECONDS);
             case "/native-login-timeouts" ->
                 server.submit(() -> Integer.toString(nativeLoginTimeouts)).get(5, TimeUnit.SECONDS);
-            case "/deliver-issued-after-expiry" -> {
+            case "/delay-result-delivery" -> {
               server
-                  .submit(() -> ServerLoginProbe.deliverIssuedAfterExpiry(server))
+                  .submit(() -> {
+                    try {
+                      TimeUnit.SECONDS.sleep(Integer.parseInt(input));
+                    } catch (InterruptedException error) {
+                      Thread.currentThread().interrupt();
+                      throw new AssertionError(error);
+                    }
+                  })
                   .get(10, TimeUnit.SECONDS);
               yield "";
             }

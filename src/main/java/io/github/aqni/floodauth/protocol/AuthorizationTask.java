@@ -6,7 +6,6 @@ import module java.base;
 
 import io.github.aqni.floodauth.auth.LoginTicket;
 import io.github.aqni.floodauth.auth.XboxAuthorization;
-import io.github.aqni.floodauth.auth.XboxAuthorization.DeviceGrant;
 import io.github.aqni.floodauth.mixin.ConfigurationAccess;
 import net.fabricmc.fabric.api.networking.v1.ServerConfigurationConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.context.PacketContext;
@@ -27,59 +26,28 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ConfigurationTask;
 import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.server.network.ServerConfigurationPacketListenerImpl;
-import net.minecraft.util.Util;
 
 /** A Fabric early task: C1 transfers instead of completing into world configuration. */
 public final class AuthorizationTask implements ConfigurationTask {
   private static final Identifier CANCEL = Identifier.fromNamespaceAndPath("floodauth", "cancel");
   private static final int DISCONNECT_PING = 0xF100DA;
 
-  private sealed interface State {
-    boolean expired();
-  }
-
-  private record Starting(FutureTask<DeviceGrant> task, long deadline) implements State {
-    @Override
-    public boolean expired() {
-      return System.nanoTime() - deadline >= 0;
-    }
-  }
-
-  private record AwaitingPoll(DeviceGrant grant) implements State {
-    @Override
-    public boolean expired() {
-      return grant.remaining().isZero();
-    }
-  }
-
-  private record Polling(DeviceGrant grant, Future<XboxAuthorization.PollResult> task)
-      implements State {
-    @Override
-    public boolean expired() {
-      return grant.remaining().isZero();
-    }
-  }
-
-  private record Transferring(long deadline) implements State {
-    @Override
-    public boolean expired() {
-      return System.nanoTime() - deadline >= 0;
-    }
-  }
-
-  private record Disconnecting(DisconnectionDetails details, long deadline) implements State {
-    @Override
-    public boolean expired() {
-      return deadline != 0 && System.nanoTime() - deadline >= 0;
-    }
+  private enum Phase {
+    REQUESTING_CODE,
+    WAITING_FOR_XBOX,
+    TRANSFERRING,
+    CLEARING_DIALOG,
+    CLOSED
   }
 
   private final MinecraftServer server;
   private final Connection connection;
   private final ServerConfigurationPacketListenerImpl listener;
-  private final XboxAuthorization authorizations;
+  private final FutureTask<XboxAuthorization.Issued> authorization;
   private final LoginTicket tickets;
-  private State state;
+  private Phase phase = Phase.REQUESTING_CODE;
+  private long deadline = afterSeconds(10);
+  private DisconnectionDetails disconnectReason;
 
   public static void register(XboxAuthorization authorizations, LoginTicket tickets) {
     ServerConfigurationConnectionEvents.BEFORE_CONFIGURE.register((listener, server) -> {
@@ -88,7 +56,7 @@ public final class AuthorizationTask implements ConfigurationTask {
     });
     ServerConfigurationConnectionEvents.DISCONNECT.register((listener, server) -> {
       var task = get(listener);
-      if (task != null) task.close();
+      if (task != null) task.authorization.cancel(true);
     });
   }
 
@@ -100,28 +68,27 @@ public final class AuthorizationTask implements ConfigurationTask {
     this.server = server;
     this.listener = listener;
     this.connection = listener.getPacketContext().orElseThrow(PacketContext.CONNECTION);
-    this.authorizations = authorizations;
     this.tickets = tickets;
-    state = new Starting(new FutureTask<>(authorizations::begin), afterSeconds(10));
+    authorization =
+        new FutureTask<>(
+            () -> authorizations.authorize(prompt -> server.execute(() -> showPrompt(prompt))));
   }
 
   @Override
   public void start(Consumer<Packet<?>> sender) {
     server.execute(() -> {
-      if (current() && state instanceof Starting starting) Util.ioPool().execute(starting.task());
+      if (current() && phase == Phase.REQUESTING_CODE)
+        Thread.ofVirtual().name("FloodAuth Xbox authorization").start(authorization);
     });
   }
 
-  private boolean accepts() {
-    var current = state;
-    return !(current instanceof Transferring || current instanceof Disconnecting)
-        && !current.expired()
-        && current();
+  private boolean authorizing() {
+    return phase == Phase.REQUESTING_CODE || phase == Phase.WAITING_FOR_XBOX;
   }
 
   /** Called after vanilla's packet-thread check. */
   public void handleAction(Identifier action, boolean hasPayload) {
-    if (!accepts()) return;
+    if (!authorizing() || System.nanoTime() - deadline >= 0 || !current()) return;
     if (hasPayload) reject("Unexpected authentication action");
     else if (action.equals(CANCEL)) reject("Authentication cancelled");
     else reject("Unknown authentication action");
@@ -131,27 +98,21 @@ public final class AuthorizationTask implements ConfigurationTask {
   @Override
   public boolean tick() {
     if (!current()) {
-      cancelTask();
+      authorization.cancel(true);
       return false;
     }
-    var current = state;
     try {
-      // Consume a completed authorization even when delivery was queued past its deadline.
-      if (current instanceof Starting starting && starting.task().isDone())
-        showPrompt(starting.task().get());
-      else if (current instanceof Polling polling && polling.task().isDone())
-        handlePoll(polling.task().get());
-      else if (current.expired()) {
-        if (current instanceof Disconnecting ending) finishDisconnect(ending.details());
-        else
-          reject(
-              current instanceof AwaitingPoll || current instanceof Polling
-                  ? "Device code expired"
-                  : "Connection timed out");
-      } else if (current instanceof AwaitingPoll(var grant) && grant.pollDue()) {
-        var task = new FutureTask<>(() -> authorizations.poll(grant));
-        state = new Polling(grant, task);
-        Util.ioPool().execute(task);
+      // A verified identity may have been ready before a delayed server tick.
+      if (authorizing() && authorization.isDone()) {
+        var issued = authorization.get();
+        handoff(tickets.sign(issued.xuid(), issued.gamertag()));
+      } else if (System.nanoTime() - deadline >= 0) {
+        switch (phase) {
+          case REQUESTING_CODE, TRANSFERRING -> reject("Connection timed out");
+          case WAITING_FOR_XBOX -> reject("Device code expired");
+          case CLEARING_DIALOG -> finishDisconnect();
+          case CLOSED -> {}
+        }
       }
     } catch (GeneralSecurityException | IOException error) {
       LOGGER.error("Login ticket signing failed", error);
@@ -171,29 +132,21 @@ public final class AuthorizationTask implements ConfigurationTask {
         && get(listener) == this;
   }
 
-  private void showPrompt(DeviceGrant grant) {
-    if (grant.remaining().isZero()) {
-      reject("Device code expired");
-      return;
-    }
-    state = new AwaitingPoll(grant);
-    listener.send(
-        new ClientboundShowDialogPacket(
-            Holder.direct(AuthorizationDialog.create(grant.prompt(), CANCEL))));
-  }
-
-  private void handlePoll(XboxAuthorization.PollResult result)
-      throws GeneralSecurityException, IOException {
-    switch (result) {
-      case DeviceGrant next -> state = new AwaitingPoll(next);
-      case XboxAuthorization.Issued(var xuid, var gamertag) ->
-          handoff(tickets.sign(xuid, gamertag));
+  private void showPrompt(XboxAuthorization.Prompt prompt) {
+    if (!current() || phase != Phase.REQUESTING_CODE) return;
+    phase = Phase.WAITING_FOR_XBOX;
+    deadline = prompt.expiresAtNanos();
+    if (System.nanoTime() - deadline < 0) {
+      listener.send(
+          new ClientboundShowDialogPacket(
+              Holder.direct(AuthorizationDialog.create(prompt, CANCEL))));
     }
   }
 
   private void handoff(byte[] credential) {
     var address = listener.getPacketContext().orElseThrow(ConnectionContext.DESTINATION);
-    state = new Transferring(afterSeconds(5));
+    phase = Phase.TRANSFERRING;
+    deadline = afterSeconds(5);
     listener.send(
         new ClientboundStoreCookiePacket(LoginCookies.METHOD, LoginCookies.restoreMarker()));
     listener.send(new ClientboundStoreCookiePacket(LoginCookies.TICKET, credential));
@@ -202,7 +155,7 @@ public final class AuthorizationTask implements ConfigurationTask {
         future -> {
           if (!future.isSuccess())
             server.execute(() -> {
-              if (current()) reject("Transfer write failed");
+              if (current() && phase == Phase.TRANSFERRING) reject("Transfer write failed");
             });
         });
   }
@@ -213,35 +166,28 @@ public final class AuthorizationTask implements ConfigurationTask {
       server.execute(() -> listener.disconnect(details));
       return true;
     }
-    if (state instanceof Disconnecting ending) return ending.deadline() != 0;
-    cancelTask();
-    state = new Disconnecting(details, afterSeconds(5));
+    if (phase == Phase.CLOSED) return false;
+    if (phase == Phase.CLEARING_DIALOG) return true;
+    authorization.cancel(true);
+    phase = Phase.CLEARING_DIALOG;
+    disconnectReason = details;
+    deadline = afterSeconds(5);
     listener.send(ClientboundClearDialogPacket.INSTANCE);
     listener.send(new ClientboundPingPacket(DISCONNECT_PING));
     return true;
   }
 
-  private void finishDisconnect(DisconnectionDetails details) {
-    // Zero hands the remaining close sequence back to vanilla without another dialog round trip.
-    state = new Disconnecting(details, 0);
-    listener.disconnect(details);
+  private void finishDisconnect() {
+    phase = Phase.CLOSED;
+    listener.disconnect(disconnectReason);
   }
 
   public boolean handlePong(ServerboundPongPacket packet) {
     if (packet.getId() != DISCONNECT_PING) return false;
     PacketUtils.ensureRunningOnSameThread(packet, listener, server.packetProcessor());
-    if (!(state instanceof Disconnecting ending)) return false;
-    finishDisconnect(ending.details());
+    if (phase != Phase.CLEARING_DIALOG) return false;
+    finishDisconnect();
     return true;
-  }
-
-  private void close() {
-    server.execute(this::cancelTask);
-  }
-
-  private void cancelTask() {
-    if (state instanceof Starting starting) starting.task().cancel(true);
-    else if (state instanceof Polling polling) polling.task().cancel(true);
   }
 
   private static long afterSeconds(int seconds) {
@@ -254,8 +200,8 @@ public final class AuthorizationTask implements ConfigurationTask {
     if (error instanceof XboxAuthorization.Failure || error instanceof CancellationException)
       LOGGER.debug("Authorization ended: reason={}", error.getMessage());
     else LOGGER.warn("Authorization failed: exception={}", error.getClass().getName());
-    String message = error.getMessage();
-    reject(message == null || message.isBlank() ? error.getClass().getSimpleName() : message);
+    reject(
+        error instanceof XboxAuthorization.Failure ? error.getMessage() : "Authentication failed");
   }
 
   private void reject(String reason) {
