@@ -44,7 +44,7 @@ public final class AuthenticationTest implements FabricClientGameTest {
           authorization.verifyDeviceCodeExpiry();
 
           RegistryAccess registries = handoff.enterWithLinkedAccount();
-          handoff.refreshLinkOnRedemption();
+          for (int sample = 0; sample < 64; sample++) handoff.refreshLinkOnRedemption();
           handoff.discardLateIdentity();
           handoff.verifyDuplicateAdmission(registries);
           server.verifyPlayerFiles(temporary.id());

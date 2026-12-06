@@ -31,6 +31,13 @@ jobs:
           sudo apt-get install -y xvfb xauth mesa-vulkan-drivers
       - name: run client GameTest
         run: ./gradlew runProductionClientGameTest
+      - name: show dedicated server logs on failure
+        if: failure()
+        shell: bash
+        run: |
+          for log in build/run/clientGameTest/dedicated-server-*/server.log; do
+            if [[ -f "$log" ]]; then tail -n 120 "$log"; fi
+          done
       - name: upload GameTest screenshots
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7

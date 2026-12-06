@@ -366,7 +366,17 @@ final class LoginProbe implements ClientLoginPacketListener, AutoCloseable {
 
   void awaitProfile(ClientGameTestContext context) {
     await(context, () -> profile != null || rejection != null);
-    check(rejection == null, "Login probe was rejected: " + rejection);
+    check(
+        rejection == null,
+        "Login probe was rejected: "
+            + rejection
+            + " (encrypted="
+            + encrypted
+            + ", ticketRequested="
+            + cookieRequested
+            + ", compressed="
+            + compressed
+            + ")");
   }
 
   void awaitRejection(ClientGameTestContext context) {
