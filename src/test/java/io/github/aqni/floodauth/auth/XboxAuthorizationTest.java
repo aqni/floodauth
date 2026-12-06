@@ -17,7 +17,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
@@ -599,24 +601,27 @@ class XboxAuthorizationTest {
 
   @Test
   void requestTimeoutDoesNotBlockOrStartAutomaticRetries() throws Exception {
-
-    client =
-        new XboxAuthorization(
-            CLIENT_ID,
-            new XboxAuthorization.Endpoints(
-                uri("devicecode"), uri("token"), uri("user"), uri("xsts"), uri("profile")),
-            clock::get,
-            Duration.ofMillis(500));
-
     begin();
-    mock.stubFor(post("/token").willReturn(okJson(token("XboxLive.signin")).withFixedDelay(1500)));
+    mock.stubFor(post("/token").willReturn(okJson(token("XboxLive.signin")).withFixedDelay(5000)));
+    var query = new FutureTask<>(this::check);
+    var pendingAtToken = new AtomicBoolean();
+    beforeResponse("/token", () -> pendingAtToken.set(!query.isDone()));
     advance(5);
-    var query = executor.submit(this::check);
-    assertFalse(query.isDone());
-    assertEquals(
-        XboxAuthorization.Pending.RETRY,
-        assertInstanceOf(XboxAuthorization.Waiting.class, query.get(5, TimeUnit.SECONDS)).reason());
+    try (var logs = new OAuthLogs()) {
+      executor.execute(query);
+      assertEquals(
+          XboxAuthorization.Pending.RETRY,
+          assertInstanceOf(XboxAuthorization.Waiting.class, query.get(5, TimeUnit.SECONDS))
+              .reason());
+      assertTrue(
+          pendingAtToken.get(), "The token request must reach the server while check is pending");
+      assertEquals(
+          List.of(
+              "Authentication HTTP failure: stage=token, outcome=transport_error, exception=java.net.http.HttpTimeoutException"),
+          logs.messages);
+    }
     assertWaiting(XboxAuthorization.Pending.COOLDOWN);
+    advance(10);
     mock.verify(1, postRequestedFor(urlEqualTo("/token")));
     mock.verify(0, postRequestedFor(urlEqualTo("/user")));
   }

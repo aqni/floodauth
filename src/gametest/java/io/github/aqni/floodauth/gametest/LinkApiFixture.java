@@ -24,7 +24,6 @@ public final class LinkApiFixture implements AutoCloseable {
   public volatile String body = "{}";
   public volatile CountDownLatch requestStarted;
   private volatile CountDownLatch responseRelease;
-  public final AtomicInteger completed = new AtomicInteger();
 
   public LinkApiFixture() {
     try {
@@ -54,7 +53,6 @@ public final class LinkApiFixture implements AutoCloseable {
             output.write(response);
           } finally {
             exchange.close();
-            completed.incrementAndGet();
           }
         });
     server.start();

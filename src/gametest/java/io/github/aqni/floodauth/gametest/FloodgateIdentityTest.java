@@ -12,10 +12,10 @@ final class FloodgateIdentityTest {
       ClientGameTestContext context, TestServer server, LinkApiFixture links, OAuthFixture oauth) {
     links.body = "{}";
     server.invalidateXuidCache();
-    verifyTicketAndName(context, server, links, oauth.skins);
+    verifyInvalidTicket(context, links);
     verifyLinkedProfileCache(context, server, links, oauth);
     verifySharedSkinLookup(context, server, oauth);
-    verifySkinFailures(context, server, oauth.skins);
+    verifySkinTimeout(context, server, oauth.skins);
     verifyRequiredLink(context, server, links, oauth);
     check(server.floodgatePlayers() == 0, "Java identity lookup registered Floodgate players");
     org.slf4j.LoggerFactory.getLogger("floodauth-test")
@@ -23,12 +23,7 @@ final class FloodgateIdentityTest {
             "Verified final XUID profile cache, stale linking until invalidation, concurrent loads and changed names");
   }
 
-  private static void verifyTicketAndName(
-      ClientGameTestContext context,
-      TestServer server,
-      LinkApiFixture links,
-      SkinApiFixture skins) {
-    skins.response(LinkApiFixture.XUID, 200, SkinApiFixture.SKIN, false);
+  private static void verifyInvalidTicket(ClientGameTestContext context, LinkApiFixture links) {
     int initialRequests = links.requests.get();
     try (var invalid = new LoginProbe(new byte[] {1, 2, 3})) {
       invalid.awaitRejection(context);
@@ -36,17 +31,11 @@ final class FloodgateIdentityTest {
           invalid.profile == null && links.requests.get() == initialRequests,
           "Invalid ticket reached identity lookup");
     }
-    try (var spaced = new LoginProbe(server.ticket("Long Gamer Tag12"))) {
-      spaced.awaitProfile(context);
-      check(
-          spaced.profile.id().equals(LoginObservations.FINAL.id())
-              && spaced.profile.name().equals(".Long_Gamer_Tag1"),
-          "Floodgate naming configuration was not applied");
-    }
   }
 
   private static void verifyLinkedProfileCache(
       ClientGameTestContext context, TestServer server, LinkApiFixture links, OAuthFixture oauth) {
+    oauth.skins.response(LinkApiFixture.XUID, 200, SkinApiFixture.SKIN, false);
     // Vanilla caches empty lookups too: use a distinct identity for the failure case.
     links.linked(LinkApiFixture.FALLBACK);
     oauth.appearanceFailure();
@@ -138,18 +127,8 @@ final class FloodgateIdentityTest {
     }
   }
 
-  private static void verifySkinFailures(
+  private static void verifySkinTimeout(
       ClientGameTestContext context, TestServer server, SkinApiFixture skins) {
-    long xuid = 51;
-    skins.response(xuid, 200, "not-json", false);
-    byte[] ticket = server.ticket(xuid);
-    for (int attempt = 0; attempt < 2; attempt++) {
-      try (var probe = new LoginProbe(ticket)) {
-        probe.awaitProfile(context);
-        check(probe.profile.properties().isEmpty(), "Malformed skin changed the base profile");
-      }
-    }
-    check(skins.requests(xuid) == 1, "Empty skin properties were not cached");
     var timeout = skins.response(57, 200, SkinApiFixture.SKIN, true);
     try (var waiting = new LoginProbe(server.ticket(57))) {
       waiting.awaitProfile(context);

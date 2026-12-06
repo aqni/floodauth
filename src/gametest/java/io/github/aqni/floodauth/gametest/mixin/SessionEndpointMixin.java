@@ -12,12 +12,14 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 abstract class SessionEndpointMixin {
   @Inject(method = "getUrl", at = @At("HEAD"), cancellable = true)
   private void localSession(Service service, String key, CallbackInfoReturnable<String> cir) {
+    String base = System.getProperty("floodauth.test.oauthUrl");
+    if (base == null) return;
     if (service == Service.SESSION && key.equals("verify")) {
-      cir.setReturnValue(System.getProperty("floodauth.test.oauthUrl") + "/session/verify");
+      cir.setReturnValue(base + "/session/verify");
     } else if (service == Service.SESSION && key.equals("getProfileById")) {
-      cir.setReturnValue(System.getProperty("floodauth.test.oauthUrl") + "/appearance/{profileId}");
+      cir.setReturnValue(base + "/appearance/{profileId}");
     } else if (service == Service.PROFILES && key.equals("getByName")) {
-      cir.setReturnValue(System.getProperty("floodauth.test.oauthUrl") + "/java/{name}");
+      cir.setReturnValue(base + "/java/{name}");
     }
   }
 }

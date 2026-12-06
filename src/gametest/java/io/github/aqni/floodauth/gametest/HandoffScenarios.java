@@ -137,27 +137,33 @@ record HandoffScenarios(
       int packetsBeforeCancel = LoginObservations.packets.size();
       int profilesBeforeCancel = LoginObservations.profiles.size();
       int operationsBeforeCancel = server.state().operations().size();
-      int completedBeforeCancel = links.completed.get();
       connect(context, new TransferState(handoff(server.ticket()), Map.of(), false));
       context.waitFor(c -> links.requestStarted.getCount() == 0, 200);
       server.waitFor(context, LoginObservations.ServerState::resolving);
       if (expire) {
         server.expireAuthentication();
-        waitForRejection(context, "Connection timed out");
+        context.waitForScreen(DisconnectedScreen.class);
       } else {
         context.runOnClient(c ->
             check(click(c.gui.screen(), "Cancel"), "Missing ConnectScreen cancellation button"));
       }
-      server.waitFor(context, state -> state.queryObsolete() && state.activeSessions() == 0);
+      var closed =
+          server.waitFor(context, state -> state.queryObsolete() && state.activeSessions() == 0);
+      if (expire) {
+        // The transfer screen can show the generic disconnect after the channel closes.
+        check(
+            "FloodAuth: Connection timed out".equals(closed.resolutionDisconnectReason()),
+            "Unexpected server disconnect reason: " + closed.resolutionDisconnectReason());
+      }
+      check(!closed.resolutionHandled(), "Identity lookup finished before the fixture released it");
       links.release();
-      context.waitFor(c -> links.completed.get() > completedBeforeCancel, 200);
-      context.waitTicks(5);
+      var handled = server.waitFor(context, LoginObservations.ServerState::resolutionHandled);
       check(
           LoginObservations.packets.size() == packetsBeforeCancel
               && LoginObservations.profiles.size() == profilesBeforeCancel,
           "Late C2 query admitted a profile after " + (expire ? "timeout" : "disconnect"));
       check(
-          server.state().operations().size() == operationsBeforeCancel,
+          handled.operations().size() == operationsBeforeCancel,
           "Late C2 result entered vanilla verification after "
               + (expire ? "timeout" : "disconnect"));
     }

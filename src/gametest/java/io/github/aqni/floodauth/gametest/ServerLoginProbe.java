@@ -28,6 +28,7 @@ import org.geysermc.floodgate.api.FloodgateApi;
 final class ServerLoginProbe {
   private WeakReference<Connection> lastChecking;
   private WeakReference<Connection> lastResolution;
+  private boolean resolutionHandled;
 
   static void deliverIssuedAfterExpiry(MinecraftServer server) {
     try {
@@ -76,17 +77,10 @@ final class ServerLoginProbe {
     }
   }
 
-  static void expireAuthentication(MinecraftServer server) {
-    var flow =
-        server.getConnection().getConnections().stream()
-            .filter(Connection::isConnected)
-            .map(connection -> connection.getPacketListener())
-            .filter(ServerLoginPacketListenerImpl.class::isInstance)
-            .filter(ServerLoginProbe::activeState)
-            .map(listener -> LoginFlow.get((ServerLoginPacketListenerImpl) listener))
-            .filter(Objects::nonNull)
-            .findFirst()
-            .orElseThrow();
+  void expireAuthentication() {
+    var connection = lastResolution == null ? null : lastResolution.get();
+    check(connection != null && connection.isConnected(), "Expected the pending identity lookup");
+    var flow = LoginFlow.get((ServerLoginPacketListenerImpl) connection.getPacketListener());
     try {
       var deadline = flow.getClass().getDeclaredField("deadline");
       deadline.setAccessible(true);
@@ -143,7 +137,10 @@ final class ServerLoginProbe {
     sessions.stream()
         .filter(p -> p.phase().equals("RESOLVING"))
         .findFirst()
-        .ifPresent(p -> lastResolution = new WeakReference<>(p.connection()));
+        .ifPresent(p -> observeResolution(server, p.connection()));
+    var resolvingConnection = lastResolution == null ? null : lastResolution.get();
+    var disconnect =
+        resolvingConnection == null ? null : resolvingConnection.getDisconnectionDetails();
     return new LoginObservations.ServerState(
         List.copyOf(operations),
         sessions.size(),
@@ -158,11 +155,30 @@ final class ServerLoginProbe {
         obsolete(lastChecking),
         sessions.stream().anyMatch(p -> p.phase().equals("RESOLVING")),
         obsolete(lastResolution),
+        resolutionHandled,
+        disconnect == null ? null : disconnect.reason().getString(),
         server.isDedicatedServer(),
         server.usesAuthentication(),
         server.acceptsTransfers(),
         FabricLoader.getInstance().getEnvironmentType().name(),
         ProcessHandle.current().pid());
+  }
+
+  private void observeResolution(MinecraftServer server, Connection connection) {
+    if (lastResolution != null && lastResolution.refersTo(connection)) return;
+    var observed = new WeakReference<>(connection);
+    lastResolution = observed;
+    resolutionHandled = false;
+    var listener = (ServerLoginPacketListenerImpl) connection.getPacketListener();
+    // Queue the marker behind any server-thread work submitted by this authenticator.
+    listener
+        .getPacketContext()
+        .set(
+            TestServerBootstrap.AUTHENTICATOR_FINISHED,
+            () ->
+                server.execute(() -> {
+                  if (lastResolution == observed) resolutionHandled = true;
+                }));
   }
 
   /** Observations do not register or retain production connections. */
