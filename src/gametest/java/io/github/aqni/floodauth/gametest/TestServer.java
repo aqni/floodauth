@@ -75,8 +75,7 @@ final class TestServer implements AutoCloseable {
       process =
           new ProcessBuilder(
                   ProcessHandle.current().info().command().orElseThrow(),
-                  // Floodgate b69 installs its handshake handler after forwarding the accepted channel.
-                  // Keep accept and child reads on one event loop so the handler sees the handshake.
+                  // Floodgate b69 must finish injection before the first handshake read.
                   "-Dio.netty.eventLoopThreads=1",
                   "-Dfabric.gameJarPath=" + install.resolve("server.jar"),
                   "-Dfabric.addMods=" + serverMods,
