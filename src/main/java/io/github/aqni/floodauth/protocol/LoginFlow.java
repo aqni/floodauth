@@ -19,7 +19,6 @@ import net.minecraft.network.protocol.cookie.ClientboundCookieRequestPacket;
 import net.minecraft.network.protocol.cookie.ServerboundCookieResponsePacket;
 import net.minecraft.network.protocol.login.ClientboundLoginDisconnectPacket;
 import net.minecraft.network.protocol.login.ServerboundHelloPacket;
-import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ServerConfigurationPacketListenerImpl;
 import net.minecraft.server.network.ServerLoginPacketListenerImpl;
@@ -35,17 +34,31 @@ public final class LoginFlow {
   private static final int TICKET_SECONDS = 5;
   private static final int RESOLUTION_SECONDS = 10;
 
-  private record CookieRequest(Identifier key, CompletableFuture<byte[]> response) {}
+  private sealed interface State {}
+
+  private enum Phase implements State {
+    LOGIN,
+    ADMITTED,
+    CLOSED
+  }
+
+  private sealed interface Wait extends State {
+    long deadline();
+  }
+
+  private record MethodCookie(ServerboundHelloPacket hello, long deadline) implements Wait {}
+
+  private record NameLookup(long deadline) implements Wait {}
+
+  private record TicketCookie(CompletableFuture<byte[]> reply, long deadline) implements Wait {}
+
+  private record ResolvingIdentity(long deadline) implements Wait {}
 
   private final MinecraftServer server;
   private final Connection connection;
   private final ServerLoginPacketListenerImpl listener;
   private final FloodAuthMod mod;
-  private boolean disconnecting;
-  private long deadline;
-  private CompletableFuture<Method> selection;
-  private CookieRequest cookie;
-  private final CompletableFuture<GameProfile> authentication = new CompletableFuture<>();
+  private State state = Phase.LOGIN;
 
   public LoginFlow(
       MinecraftServer server,
@@ -56,7 +69,6 @@ public final class LoginFlow {
     this.connection = connection;
     this.listener = listener;
     this.mod = mod;
-    authentication.whenCompleteAsync(this::accept, server);
   }
 
   public static LoginFlow get(ServerLoginPacketListenerImpl listener) {
@@ -66,71 +78,61 @@ public final class LoginFlow {
   /** Returns true when vanilla may process this Hello. */
   public boolean select(ServerboundHelloPacket hello) {
     requireCurrent();
-    if (selection != null) throw new IllegalStateException("Unexpected Hello");
+    if (state != Phase.LOGIN) throw new IllegalStateException("Unexpected Hello");
     if (ConnectionContext.of(connection).method != null) return true;
-    var resolver = server.services().nameToIdCache();
-    boolean online = server.usesAuthentication();
-    deadline = afterSeconds(SELECTION_SECONDS);
-    selection =
-        requestCookie(LoginCookies.METHOD)
-            .thenCompose(hint -> {
-              if (LoginCookies.requestsRestore(hint)) {
-                return CompletableFuture.completedFuture(Method.RESTORE);
-              }
-              if (!online) return CompletableFuture.completedFuture(Method.AUTHORIZATION);
-              // Only name discovery may block; Cookie routing stays on the server thread.
-              return CompletableFuture.supplyAsync(
-                  () ->
-                      resolver
-                              .get(hello.name())
-                              .filter(profile -> profile.id().equals(hello.profileId()))
-                              .isPresent()
-                          ? Method.MOJANG
-                          : Method.AUTHORIZATION,
-                  Util.ioPool());
-            });
-    selection
-        .orTimeout(SELECTION_SECONDS, TimeUnit.SECONDS)
-        .whenCompleteAsync(
-            (selected, error) -> {
-              if (!current()) return;
-              try {
-                if (error != null) throw new CompletionException(error);
-                checkDeadline();
-                selection = null;
-                deadline = 0;
-                ConnectionContext.of(connection).method = selected;
-                listener.handleHello(hello);
-              } catch (RuntimeException failure) {
-                fail(failure);
-              }
-            },
-            server);
+    state = new MethodCookie(hello, afterSeconds(SELECTION_SECONDS));
+    connection.send(new ClientboundCookieRequestPacket(LoginCookies.METHOD));
     return false;
   }
 
   public void receiveCookie(ServerboundCookieResponsePacket packet) {
     requireCurrent();
-    checkDeadline();
-    if (cookie == null || !cookie.key().equals(packet.key()))
+    if (disconnectIfExpired(System.nanoTime())) return;
+    if (state instanceof MethodCookie method && LoginCookies.METHOD.equals(packet.key())) {
+      selectMethod(method, packet.payload());
+    } else if (state instanceof TicketCookie ticket && LoginCookies.TICKET.equals(packet.key())) {
+      state = new ResolvingIdentity(afterSeconds(RESOLUTION_SECONDS));
+      ticket.reply().complete(packet.payload());
+    } else {
       throw new IllegalStateException("Unexpected Cookie response");
-    var pending = cookie;
-    cookie = null;
-    // The restored identity gets a fresh bounded resolution phase after Cookie delivery.
-    if (pending.key().equals(LoginCookies.TICKET)) {
-      deadline = afterSeconds(RESOLUTION_SECONDS);
-      authentication.orTimeout(RESOLUTION_SECONDS, TimeUnit.SECONDS);
     }
-    pending.response().complete(packet.payload());
   }
 
-  private CompletableFuture<byte[]> requestCookie(Identifier key) {
-    requireCurrent();
-    if (cookie != null) throw new IllegalStateException("Cookie request already pending");
-    var response = new CompletableFuture<byte[]>();
-    cookie = new CookieRequest(key, response);
-    connection.send(new ClientboundCookieRequestPacket(key));
-    return response;
+  private void selectMethod(MethodCookie method, byte[] hint) {
+    if (LoginCookies.requestsRestore(hint)) {
+      resumeHello(method.hello(), Method.RESTORE);
+    } else if (!server.usesAuthentication()) {
+      resumeHello(method.hello(), Method.AUTHORIZATION);
+    } else {
+      var lookup = new NameLookup(method.deadline());
+      state = lookup;
+      var hello = method.hello();
+      var resolver = server.services().nameToIdCache();
+      CompletableFuture.supplyAsync(
+              () ->
+                  resolver
+                      .get(hello.name())
+                      .filter(profile -> profile.id().equals(hello.profileId()))
+                      .isPresent(),
+              Util.ioPool())
+          .whenCompleteAsync(
+              (found, error) -> {
+                if (!current() || state != lookup || disconnectIfExpired(System.nanoTime())) return;
+                try {
+                  if (error != null) throw new CompletionException(error);
+                  resumeHello(hello, found ? Method.MOJANG : Method.AUTHORIZATION);
+                } catch (RuntimeException failure) {
+                  fail(failure);
+                }
+              },
+              server);
+    }
+  }
+
+  private void resumeHello(ServerboundHelloPacket hello, Method selected) {
+    ConnectionContext.of(connection).method = selected;
+    state = Phase.LOGIN;
+    listener.handleHello(hello);
   }
 
   /** Called only by vanilla's authentication thread; no mutable flow state is written here. */
@@ -141,14 +143,21 @@ public final class LoginFlow {
     if (method != Method.RESTORE)
       throw new IllegalStateException("No custom authentication selected");
     try {
+      long deadline = afterSeconds(TICKET_SECONDS);
       var encoded =
           server
               .submit(() -> {
                 requireCurrent();
-                deadline = afterSeconds(TICKET_SECONDS);
-                return requestCookie(LoginCookies.TICKET);
+                if (state != Phase.LOGIN)
+                  throw new IllegalStateException("Unexpected ticket request");
+                if (System.nanoTime() - deadline >= 0)
+                  throw new IllegalStateException("Connection timed out");
+                var reply = new CompletableFuture<byte[]>();
+                state = new TicketCookie(reply, deadline);
+                connection.send(new ClientboundCookieRequestPacket(LoginCookies.TICKET));
+                return reply;
               })
-              .thenCompose(response -> response)
+              .thenCompose(reply -> reply)
               .get(TICKET_SECONDS, TimeUnit.SECONDS);
       if (encoded == null) throw new IllegalStateException("Missing login ticket");
       var ticket = mod.tickets().verify(encoded);
@@ -167,35 +176,32 @@ public final class LoginFlow {
     }
   }
 
-  /** Completing the result resumes its single server-thread acceptance callback. */
   public void authenticated(GameProfile profile) {
-    authentication.complete(profile);
+    server.execute(() -> {
+      if (!current() || disconnectIfExpired(System.nanoTime())) return;
+      var method = ConnectionContext.of(connection).method;
+      if (!(state instanceof ResolvingIdentity && method == Method.RESTORE)
+          && !(state == Phase.LOGIN && method == Method.AUTHORIZATION)) return;
+      state = Phase.ADMITTED;
+      try {
+        if (method == Method.RESTORE) ProfileDiagnostics.log("accepted", profile);
+        ((LoginAccess) listener).floodauth$acceptProfile(profile);
+      } catch (RuntimeException error) {
+        fail(error);
+      }
+    });
   }
 
   /** Policy refusals disconnect normally, without entering the exception logging path. */
   public void reject(String reason) {
     server.execute(() -> {
-      if (current()) disconnect(reason);
+      if (current() && !disconnectIfExpired(System.nanoTime())) disconnect(reason);
     });
-  }
-
-  private void accept(GameProfile profile, Throwable error) {
-    if (!current()) return;
-    try {
-      if (error != null) throw new CompletionException(error);
-      checkDeadline();
-      deadline = 0;
-      if (ConnectionContext.of(connection).method == Method.RESTORE)
-        ProfileDiagnostics.log("accepted", profile);
-      ((LoginAccess) listener).floodauth$acceptProfile(profile);
-    } catch (RuntimeException failure) {
-      fail(failure);
-    }
   }
 
   public void fail(Throwable error) {
     server.execute(() -> {
-      if (!current()) return;
+      if (!current() || disconnectIfExpired(System.nanoTime())) return;
       var failure = error;
       while ((failure instanceof CompletionException
               || failure instanceof ExecutionException
@@ -211,7 +217,7 @@ public final class LoginFlow {
   }
 
   private void disconnect(String reason) {
-    disconnecting = true;
+    close();
     connection.setReadOnly();
     var message = Component.literal("FloodAuth: " + reason);
     // Keep the socket open until the Login disconnect packet has been written.
@@ -222,6 +228,7 @@ public final class LoginFlow {
 
   /** Releases Login resources and starts C1's task if this connection needs Xbox authorization. */
   public boolean finishLogin(ServerConfigurationPacketListenerImpl configuration) {
+    if (state == Phase.CLOSED) return true;
     close();
     var method = ConnectionContext.of(connection).method;
     if (method == Method.AUTHORIZATION) {
@@ -239,19 +246,20 @@ public final class LoginFlow {
   }
 
   public void close() {
-    authentication.cancel(false);
-    deadline = 0;
-    if (selection != null) selection.cancel(true);
-    selection = null;
-    if (cookie != null) {
-      var pending = cookie;
-      cookie = null;
-      pending.response().completeExceptionally(new CancellationException("Connection closed"));
-    }
+    var previous = state;
+    state = Phase.CLOSED;
+    if (previous instanceof TicketCookie ticket) ticket.reply().cancel(false);
+  }
+
+  /** Vanilla Login ticks also bound FloodAuth waits when no further packets arrive. */
+  public boolean disconnectIfExpired(long now) {
+    if (!(state instanceof Wait wait) || now - wait.deadline() < 0 || !current()) return false;
+    disconnect("Connection timed out");
+    return true;
   }
 
   private boolean current() {
-    return !disconnecting
+    return state != Phase.CLOSED
         && get(listener) == this
         && listener.isAcceptingMessages()
         && connection.getPacketListener() == listener;
@@ -259,11 +267,6 @@ public final class LoginFlow {
 
   private void requireCurrent() {
     if (!current()) throw new CancellationException("Connection closed");
-  }
-
-  private void checkDeadline() {
-    if (deadline != 0 && System.nanoTime() - deadline >= 0)
-      throw new IllegalStateException("Connection timed out");
   }
 
   private static long afterSeconds(int seconds) {

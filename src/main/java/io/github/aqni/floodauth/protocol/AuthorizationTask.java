@@ -29,12 +29,16 @@ public final class AuthorizationTask implements ConfigurationTask {
   private static final Identifier CANCEL = Identifier.fromNamespaceAndPath("floodauth", "cancel");
   private static final int DISCONNECT_PING = 0xF100DA;
 
-  private enum Phase {
-    REQUESTING_CODE,
-    WAITING_FOR_XBOX,
-    TRANSFERRING,
-    CLEARING_DIALOG,
-    CLOSED
+  private sealed interface State {}
+
+  private record Authorizing(long deadline, String timeoutReason) implements State {}
+
+  private record Transferring(long deadline) implements State {}
+
+  private record ClearingDialog(DisconnectionDetails reason, long deadline) implements State {}
+
+  private enum Closed implements State {
+    INSTANCE
   }
 
   private final MinecraftServer server;
@@ -42,9 +46,7 @@ public final class AuthorizationTask implements ConfigurationTask {
   private final ServerConfigurationPacketListenerImpl listener;
   private final FutureTask<XboxAuthorization.Issued> authorization;
   private final LoginTicket tickets;
-  private Phase phase = Phase.REQUESTING_CODE;
-  private long deadline = afterSeconds(10);
-  private DisconnectionDetails disconnectReason;
+  private State state = new Authorizing(afterSeconds(10), "Connection timed out");
 
   AuthorizationTask(
       MinecraftServer server,
@@ -64,18 +66,16 @@ public final class AuthorizationTask implements ConfigurationTask {
   @Override
   public void start(Consumer<Packet<?>> sender) {
     server.execute(() -> {
-      if (current() && phase == Phase.REQUESTING_CODE)
+      if (current() && state instanceof Authorizing)
         Thread.ofVirtual().name("FloodAuth Xbox authorization").start(authorization);
     });
   }
 
-  private boolean authorizing() {
-    return phase == Phase.REQUESTING_CODE || phase == Phase.WAITING_FOR_XBOX;
-  }
-
   /** Called after vanilla's packet-thread check. */
   public void handleAction(Identifier action, boolean hasPayload) {
-    if (!authorizing() || System.nanoTime() - deadline >= 0 || !current()) return;
+    if (!(state instanceof Authorizing auth)
+        || System.nanoTime() - auth.deadline() >= 0
+        || !current()) return;
     if (hasPayload) reject("Unexpected authentication action");
     else if (action.equals(CANCEL)) reject("Authentication cancelled");
     else reject("Unknown authentication action");
@@ -90,24 +90,33 @@ public final class AuthorizationTask implements ConfigurationTask {
     }
     try {
       // A verified identity may have been ready before a delayed server tick.
-      if (authorizing() && authorization.isDone()) {
-        var issued = authorization.get();
-        handoff(tickets.sign(issued.xuid(), issued.gamertag()));
-      } else if (System.nanoTime() - deadline >= 0) {
-        switch (phase) {
-          case REQUESTING_CODE, TRANSFERRING -> reject("Connection timed out");
-          case WAITING_FOR_XBOX -> reject("Device code expired");
-          case CLEARING_DIALOG -> finishDisconnect();
-          case CLOSED -> {}
+      long now = System.nanoTime();
+      switch (state) {
+        case Authorizing auth -> {
+          switch (authorization.state()) {
+            case SUCCESS -> {
+              var issued = authorization.resultNow();
+              handoff(tickets.sign(issued.xuid(), issued.gamertag()));
+            }
+            case FAILED -> reject(authorization.exceptionNow());
+            case CANCELLED -> reject("Authentication cancelled");
+            case RUNNING -> {
+              if (now - auth.deadline() >= 0) reject(auth.timeoutReason());
+            }
+          }
         }
+        case Transferring transfer -> {
+          if (now - transfer.deadline() >= 0) reject("Connection timed out");
+        }
+        case ClearingDialog closing -> {
+          if (now - closing.deadline() >= 0) finishDisconnect(closing);
+        }
+        case Closed ignored -> {}
       }
     } catch (GeneralSecurityException | IOException error) {
       LOGGER.error("Login ticket signing failed", error);
       reject("Cannot sign login ticket");
-    } catch (InterruptedException error) {
-      Thread.currentThread().interrupt();
-      reject("Authentication operation interrupted");
-    } catch (ExecutionException | RuntimeException error) {
+    } catch (RuntimeException error) {
       reject(error);
     }
     return false; // C1 transfers; it must never advance into world configuration.
@@ -120,10 +129,9 @@ public final class AuthorizationTask implements ConfigurationTask {
   }
 
   private void showPrompt(XboxAuthorization.Prompt prompt) {
-    if (!current() || phase != Phase.REQUESTING_CODE) return;
-    phase = Phase.WAITING_FOR_XBOX;
-    deadline = prompt.expiresAtNanos();
-    if (System.nanoTime() - deadline < 0) {
+    if (!current() || !(state instanceof Authorizing)) return;
+    state = new Authorizing(prompt.expiresAtNanos(), "Device code expired");
+    if (System.nanoTime() - prompt.expiresAtNanos() < 0) {
       listener.send(
           new ClientboundShowDialogPacket(
               Holder.direct(AuthorizationDialog.create(prompt, CANCEL))));
@@ -132,8 +140,7 @@ public final class AuthorizationTask implements ConfigurationTask {
 
   private void handoff(byte[] credential) {
     var address = Objects.requireNonNull(ConnectionContext.of(connection).destination);
-    phase = Phase.TRANSFERRING;
-    deadline = afterSeconds(5);
+    state = new Transferring(afterSeconds(5));
     listener.send(
         new ClientboundStoreCookiePacket(LoginCookies.METHOD, LoginCookies.restoreMarker()));
     listener.send(new ClientboundStoreCookiePacket(LoginCookies.TICKET, credential));
@@ -142,7 +149,7 @@ public final class AuthorizationTask implements ConfigurationTask {
         future -> {
           if (!future.isSuccess())
             server.execute(() -> {
-              if (current() && phase == Phase.TRANSFERRING) reject("Transfer write failed");
+              if (current() && state instanceof Transferring) reject("Transfer write failed");
             });
         });
   }
@@ -150,30 +157,30 @@ public final class AuthorizationTask implements ConfigurationTask {
   /** Returns true when native disconnect has been deferred. */
   public boolean disconnect(DisconnectionDetails details) {
     if (!server.isSameThread()) {
-      server.execute(() -> listener.disconnect(details));
+      server.execute(() -> {
+        if (current()) listener.disconnect(details);
+      });
       return true;
     }
-    if (phase == Phase.CLOSED) return false;
-    if (phase == Phase.CLEARING_DIALOG) return true;
+    if (state == Closed.INSTANCE) return false;
+    if (state instanceof ClearingDialog) return true;
     authorization.cancel(true);
-    phase = Phase.CLEARING_DIALOG;
-    disconnectReason = details;
-    deadline = afterSeconds(5);
+    state = new ClearingDialog(details, afterSeconds(5));
     listener.send(ClientboundClearDialogPacket.INSTANCE);
     listener.send(new ClientboundPingPacket(DISCONNECT_PING));
     return true;
   }
 
-  private void finishDisconnect() {
-    phase = Phase.CLOSED;
-    listener.disconnect(disconnectReason);
+  private void finishDisconnect(ClearingDialog closing) {
+    state = Closed.INSTANCE;
+    listener.disconnect(closing.reason());
   }
 
   public boolean handlePong(ServerboundPongPacket packet) {
     if (packet.getId() != DISCONNECT_PING) return false;
     PacketUtils.ensureRunningOnSameThread(packet, listener, server.packetProcessor());
-    if (phase != Phase.CLEARING_DIALOG) return false;
-    finishDisconnect();
+    if (!(state instanceof ClearingDialog closing)) return false;
+    finishDisconnect(closing);
     return true;
   }
 
@@ -182,8 +189,6 @@ public final class AuthorizationTask implements ConfigurationTask {
   }
 
   private void reject(Throwable error) {
-    while ((error instanceof CompletionException || error instanceof ExecutionException)
-        && error.getCause() != null) error = error.getCause();
     if (error instanceof XboxAuthorization.Failure || error instanceof CancellationException)
       LOGGER.debug("Authorization ended: reason={}", error.getMessage());
     else LOGGER.warn("Authorization failed: exception={}", error.getClass().getName());

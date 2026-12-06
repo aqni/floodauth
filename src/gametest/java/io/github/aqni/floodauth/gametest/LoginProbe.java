@@ -79,6 +79,7 @@ final class LoginProbe implements ClientLoginPacketListener, AutoCloseable {
   volatile boolean ready;
   volatile Component rejection;
   volatile Identifier cancelAction;
+  volatile boolean answerPing = true;
   volatile ClientboundTransferPacket transfer;
   volatile boolean methodCleared;
   volatile byte[] issuedTicket;
@@ -335,8 +336,9 @@ final class LoginProbe implements ClientLoginPacketListener, AutoCloseable {
                   case ClientboundFinishConfigurationPacket ignored -> ready = true;
                   case ClientboundKeepAlivePacket packet ->
                       connection.send(new ServerboundKeepAlivePacket(packet.getId()));
-                  case ClientboundPingPacket packet ->
-                      connection.send(new ServerboundPongPacket(packet.getId()));
+                  case ClientboundPingPacket packet -> {
+                    if (answerPing) connection.send(new ServerboundPongPacket(packet.getId()));
+                  }
                   case ClientboundShowDialogPacket packet -> {
                     var dialog = (NoticeDialog) packet.dialog().value();
                     var action = (StaticAction) dialog.action().action().orElseThrow();

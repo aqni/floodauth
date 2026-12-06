@@ -76,6 +76,8 @@ record AuthorizationScenarios(
         invalid.awaitProfile(context);
         invalid.configure();
         invalid.await(context, () -> invalid.cancelAction != null);
+        // Exercise both dialog-close paths, including a client that never acknowledges the ping.
+        invalid.answerPing = withPayload;
         invalid.invalidAuthorizationAction(withPayload);
         invalid.awaitRejection(context);
         String expected =

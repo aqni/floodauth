@@ -8,9 +8,7 @@ import io.github.aqni.floodauth.protocol.LoginFlow;
 import java.lang.ref.WeakReference;
 import java.util.List;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
-import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 import net.fabricmc.fabric.api.networking.v1.context.PacketContextProvider;
 import net.fabricmc.loader.api.FabricLoader;
@@ -46,15 +44,9 @@ final class ServerLoginProbe {
     var connection = lastResolution == null ? null : lastResolution.get();
     check(connection != null && connection.isConnected(), "Expected the pending identity lookup");
     var flow = LoginFlow.get((ServerLoginPacketListenerImpl) connection.getPacketListener());
-    try {
-      var deadline = flow.getClass().getDeclaredField("deadline");
-      deadline.setAccessible(true);
-      deadline.setLong(flow, System.nanoTime() - 1);
-      ((CompletableFuture<?>) field(flow, "authentication"))
-          .completeExceptionally(new TimeoutException("Connection timed out"));
-    } catch (ReflectiveOperationException error) {
-      throw new AssertionError("Could not expire Login authentication", error);
-    }
+    check(
+        flow.disconnectIfExpired(System.nanoTime() + java.time.Duration.ofMinutes(1).toNanos()),
+        "Expected a bounded identity lookup");
   }
 
   LoginObservations.ServerState snapshot(
@@ -155,10 +147,7 @@ final class ServerLoginProbe {
       if (flow == null) return "Native";
       if (ConnectionContext.method(login) == ConnectionContext.Method.AUTHORIZATION)
         return "Authorizing";
-      return field(login, "state").toString().equals("AUTHENTICATING")
-              && field(flow, "cookie") == null
-              && (long) field(flow, "deadline") != 0
-              && System.nanoTime() - (long) field(flow, "deadline") < 0
+      return field(flow, "state").getClass().getSimpleName().equals("ResolvingIdentity")
           ? "RESOLVING"
           : "Native";
 

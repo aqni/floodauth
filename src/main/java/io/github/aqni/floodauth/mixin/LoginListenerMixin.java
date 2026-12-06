@@ -59,6 +59,11 @@ abstract class LoginListenerMixin implements LoginAccess {
           new LoginFlow(server, connection, (ServerLoginPacketListenerImpl) (Object) this, mod);
   }
 
+  @Inject(method = "tick", at = @At("HEAD"))
+  private void floodauth$tick(CallbackInfo ci) {
+    if (floodauth$flow != null) floodauth$flow.disconnectIfExpired(System.nanoTime());
+  }
+
   @Inject(method = "onDisconnect", at = @At("HEAD"))
   private void floodauth$closed(CallbackInfo ci) {
     var flow = floodauth$detachFlow();
