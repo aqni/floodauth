@@ -45,6 +45,7 @@ public final class LoginObservations {
   public static final List<GameProfile> profiles = new CopyOnWriteArrayList<>();
   public static final List<String> packets = new CopyOnWriteArrayList<>();
   public static volatile byte[] ticket;
+  public static volatile String disconnectReason;
 
   private LoginObservations() {}
 

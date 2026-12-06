@@ -6,7 +6,6 @@
 		"HandshakeListenerMixin",
 		"ConfigurationListenerMixin",
 		"ConnectionMixin",
-		"PlayerJoinMixin",
 		"AuthorizationMixin",
 		"LoginListenerMixin",
 		"LoginAuthenticatorMixin",

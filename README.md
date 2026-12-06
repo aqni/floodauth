@@ -24,6 +24,8 @@ FloodAuth creates `config/floodauth.properties` on first startup. The bundled Mi
 2. Open the displayed Microsoft URL and enter the code to sign in.
 3. Return to the game. You will join the server automatically once sign-in completes.
 
+If the code dialog stays open after sign-in is cancelled, declined or expires, press Esc to see the disconnect reason.
+
 FloodAuth requests the `XboxLive.signin` permission to verify your Xbox ID (XUID) and read your gamertag. It does not request offline access or store Microsoft or Xbox access tokens.
 
 ## Floodgate integration

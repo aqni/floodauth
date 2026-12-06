@@ -8,16 +8,11 @@ import io.github.aqni.floodauth.auth.LoginTicket;
 import io.github.aqni.floodauth.auth.XboxAuthorization;
 import net.minecraft.core.Holder;
 import net.minecraft.network.Connection;
-import net.minecraft.network.DisconnectionDetails;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.Packet;
-import net.minecraft.network.protocol.PacketUtils;
-import net.minecraft.network.protocol.common.ClientboundClearDialogPacket;
-import net.minecraft.network.protocol.common.ClientboundPingPacket;
 import net.minecraft.network.protocol.common.ClientboundShowDialogPacket;
 import net.minecraft.network.protocol.common.ClientboundStoreCookiePacket;
 import net.minecraft.network.protocol.common.ClientboundTransferPacket;
-import net.minecraft.network.protocol.common.ServerboundPongPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.network.ConfigurationTask;
@@ -27,15 +22,12 @@ import net.minecraft.server.network.ServerConfigurationPacketListenerImpl;
 /** The sole vanilla Configuration task for a connection awaiting Xbox authorization. */
 public final class AuthorizationTask implements ConfigurationTask {
   private static final Identifier CANCEL = Identifier.fromNamespaceAndPath("floodauth", "cancel");
-  private static final int DISCONNECT_PING = 0xF100DA;
 
   private sealed interface State {}
 
   private record Authorizing(long deadline, String timeoutReason) implements State {}
 
   private record Transferring(long deadline) implements State {}
-
-  private record ClearingDialog(DisconnectionDetails reason, long deadline) implements State {}
 
   private enum Closed implements State {
     INSTANCE
@@ -108,9 +100,6 @@ public final class AuthorizationTask implements ConfigurationTask {
         case Transferring transfer -> {
           if (now - transfer.deadline() >= 0) reject("Connection timed out");
         }
-        case ClearingDialog closing -> {
-          if (now - closing.deadline() >= 0) finishDisconnect(closing);
-        }
         case Closed ignored -> {}
       }
     } catch (GeneralSecurityException | IOException error) {
@@ -154,36 +143,6 @@ public final class AuthorizationTask implements ConfigurationTask {
         });
   }
 
-  /** Returns true when native disconnect has been deferred. */
-  public boolean disconnect(DisconnectionDetails details) {
-    if (!server.isSameThread()) {
-      server.execute(() -> {
-        if (current()) listener.disconnect(details);
-      });
-      return true;
-    }
-    if (state == Closed.INSTANCE) return false;
-    if (state instanceof ClearingDialog) return true;
-    authorization.cancel(true);
-    state = new ClearingDialog(details, afterSeconds(5));
-    listener.send(ClientboundClearDialogPacket.INSTANCE);
-    listener.send(new ClientboundPingPacket(DISCONNECT_PING));
-    return true;
-  }
-
-  private void finishDisconnect(ClearingDialog closing) {
-    state = Closed.INSTANCE;
-    listener.disconnect(closing.reason());
-  }
-
-  public boolean handlePong(ServerboundPongPacket packet) {
-    if (packet.getId() != DISCONNECT_PING) return false;
-    PacketUtils.ensureRunningOnSameThread(packet, listener, server.packetProcessor());
-    if (!(state instanceof ClearingDialog closing)) return false;
-    finishDisconnect(closing);
-    return true;
-  }
-
   private static long afterSeconds(int seconds) {
     return System.nanoTime() + Duration.ofSeconds(seconds).toNanos();
   }
@@ -197,6 +156,8 @@ public final class AuthorizationTask implements ConfigurationTask {
   }
 
   private void reject(String reason) {
+    state = Closed.INSTANCE;
+    close();
     listener.disconnect(Component.literal("FloodAuth: " + reason));
   }
 

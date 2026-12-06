@@ -76,8 +76,6 @@ record AuthorizationScenarios(
         invalid.awaitProfile(context);
         invalid.configure();
         invalid.await(context, () -> invalid.cancelAction != null);
-        // Exercise both dialog-close paths, including a client that never acknowledges the ping.
-        invalid.answerPing = withPayload;
         invalid.invalidAuthorizationAction(withPayload);
         invalid.awaitRejection(context);
         String expected =
@@ -154,6 +152,18 @@ record AuthorizationScenarios(
     return credential;
   }
 
+  private void awaitDialogDisconnect(String reason) {
+    context.waitFor(c -> LoginObservations.disconnectReason != null, 200);
+    check(
+        ("FloodAuth: " + reason).equals(LoginObservations.disconnectReason),
+        "Unexpected Configuration disconnect: " + LoginObservations.disconnectReason);
+    context.runOnClient(c -> {
+      if (c.gui.screen() instanceof DialogScreen<?> dialog)
+        dialog.keyPressed(new KeyEvent(InputConstants.KEY_ESCAPE, 0, 0));
+    });
+    waitForRejection(context, reason);
+  }
+
   void verifyDenialAndCancellation() {
     int operations = server.state().operations().size();
     int packetsBeforeErrors = LoginObservations.packets.size();
@@ -161,7 +171,7 @@ record AuthorizationScenarios(
     context.waitForScreen(DialogScreen.class);
     context.runOnClient(
         c -> c.gui.screen().keyPressed(new KeyEvent(InputConstants.KEY_ESCAPE, 0, 0)));
-    waitForRejection(context, "Authentication cancelled");
+    awaitDialogDisconnect("Authentication cancelled");
 
     oauth.tokenUnavailable();
     int beforeUnavailable = oauth.tokenRequests();
@@ -169,12 +179,12 @@ record AuthorizationScenarios(
     context.waitForScreen(DialogScreen.class);
     context.waitFor(c -> oauth.tokenRequests() > beforeUnavailable, 200);
     context.runOnClient(c -> check(click(c.gui.screen(), "Cancel"), "Missing cancellation button"));
-    waitForRejection(context, "Authentication cancelled");
+    awaitDialogDisconnect("Authentication cancelled");
 
     oauth.tokenError("authorization_declined");
     connect(context, null);
     context.waitForScreen(DialogScreen.class);
-    waitForRejection(context, "Authorization declined");
+    awaitDialogDisconnect("Authorization declined");
     check(
         server.state().operations().size() == operations,
         "Declined authorization prepared a player");
@@ -190,7 +200,14 @@ record AuthorizationScenarios(
     context.waitFor(c -> oauth.tokenRequests() > tokenRequestsBeforeCancel, 200);
     context.runOnClient(
         c -> check(click(c.gui.screen(), "Cancel"), "Missing HTTP cancellation button"));
-    waitForRejection(context, "Authentication cancelled");
+    awaitDialogDisconnect("Authentication cancelled");
+
+    int tokenRequestsBeforeDisconnect = oauth.tokenRequests();
+    try (var dropped = new LoginProbe("DroppedLogin")) {
+      dropped.awaitProfile(context);
+      dropped.configure();
+      dropped.await(context, () -> oauth.tokenRequests() > tokenRequestsBeforeDisconnect);
+    } // Drop the connection during HTTP without sending the dialog's Cancel action.
     server.waitFor(context, state -> state.activeSessions() == 0);
     long afterDelayedReply = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1800);
     context.waitFor(c -> System.nanoTime() - afterDelayedReply >= 0, 200);
@@ -198,7 +215,7 @@ record AuthorizationScenarios(
         oauth.profileRequests() == profileRequestsBeforeCancel
             && links.requests.get() == linksBeforeOAuthCancel
             && LoginObservations.packets.size() == packetsBeforeErrors,
-        "Cancelled OAuth continued the identity chain or issued a handoff");
+        "Cancelled or disconnected OAuth continued the identity chain or issued a handoff");
     oauth.authorize();
     LoggerFactory.getLogger("floodauth-test")
         .info("Device Code verified automatic polling and HTTP cancellation");
@@ -215,7 +232,7 @@ record AuthorizationScenarios(
       long promptShown = System.nanoTime();
       check(server.state().activeSessions() == 1, "Idle authorization did not hold its slot");
       // The grant expires before the first poll is due.
-      waitForRejection(context, "Device code expired");
+      awaitDialogDisconnect("Device code expired");
       server.waitFor(context, state -> state.activeSessions() == 0);
       check(
           System.nanoTime() - promptShown < TimeUnit.SECONDS.toNanos(6),

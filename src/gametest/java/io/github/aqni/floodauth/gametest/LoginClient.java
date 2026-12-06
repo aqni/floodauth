@@ -69,6 +69,7 @@ final class LoginClient {
   }
 
   static void connect(ClientGameTestContext context, TransferState state) {
+    LoginObservations.disconnectReason = null;
     String address = "localhost:25566";
     context.runOnClient(c ->
         ConnectScreen.startConnecting(

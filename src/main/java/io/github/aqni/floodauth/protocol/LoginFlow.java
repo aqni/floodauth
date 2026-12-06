@@ -6,7 +6,6 @@ import module java.base;
 
 import com.mojang.authlib.GameProfile;
 import io.github.aqni.floodauth.FloodAuthMod;
-import io.github.aqni.floodauth.profile.ProfileDiagnostics;
 import io.github.aqni.floodauth.profile.ProfileResolution;
 import io.github.aqni.floodauth.profile.XuidProfileResolver;
 import io.github.aqni.floodauth.protocol.ConnectionContext.Method;
@@ -184,7 +183,6 @@ public final class LoginFlow {
           && !(state == Phase.LOGIN && method == Method.AUTHORIZATION)) return;
       state = Phase.ADMITTED;
       try {
-        if (method == Method.RESTORE) ProfileDiagnostics.log("accepted", profile);
         ((LoginAccess) listener).floodauth$acceptProfile(profile);
       } catch (RuntimeException error) {
         fail(error);
@@ -239,7 +237,6 @@ public final class LoginFlow {
       return true;
     }
     if (method == Method.RESTORE) {
-      ProfileDiagnostics.log("configuration", configuration.getOwner());
       configuration.send(new ClientboundStoreCookiePacket(LoginCookies.METHOD, new byte[0]));
     }
     return false;
