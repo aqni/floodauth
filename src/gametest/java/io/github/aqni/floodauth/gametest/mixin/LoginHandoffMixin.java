@@ -33,6 +33,14 @@ abstract class LoginHandoffMixin {
           "Custom Login released its flow before native disconnect");
   }
 
+  @Inject(
+      method = {"onDisconnect", "handleLoginAcknowledgement"},
+      at = @At("RETURN"))
+  private void released(CallbackInfo ci) {
+    var login = (ServerLoginPacketListenerImpl) (Object) this;
+    check(LoginFlow.get(login) == null, "Finished Login retained its authentication flow");
+  }
+
   @Inject(method = "startClientVerification", at = @At("HEAD"))
   private void verification(GameProfile profile, CallbackInfo ci) {
     if (ConnectionContext.customAuthentication((ServerLoginPacketListenerImpl) (Object) this))

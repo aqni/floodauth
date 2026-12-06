@@ -4,7 +4,9 @@
 	"compatibilityLevel": "JAVA_25",
 	"mixins": [
 		"HandshakeListenerMixin",
-		"ConfigurationAccess",
+		"ConfigurationListenerMixin",
+		"ConnectionMixin",
+		"PlayerJoinMixin",
 		"AuthorizationMixin",
 		"LoginListenerMixin",
 		"LoginAuthenticatorMixin",

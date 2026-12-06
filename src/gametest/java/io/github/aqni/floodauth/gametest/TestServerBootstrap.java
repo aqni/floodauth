@@ -9,7 +9,6 @@ import com.sun.net.httpserver.HttpServer;
 import io.github.aqni.floodauth.FloodAuthMod;
 import io.github.aqni.floodauth.auth.LoginTicket;
 import io.github.aqni.floodauth.auth.Xuid;
-import io.github.aqni.floodauth.protocol.LoginFlow;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -70,19 +69,8 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
           }
         });
     net.fabricmc.fabric.api.networking.v1.ServerConfigurationConnectionEvents.CONFIGURE.register(
-        (listener, server) -> {
-          check(
-              LoginFlow.get(listener) == null,
-              "Configuration retained LoginFlow after the early event");
-          recordOperation("configuration-event", listener.getOwner().id());
-        });
+        (listener, server) -> recordOperation("configuration-event", listener.getOwner().id()));
     ServerLifecycleEvents.SERVER_STARTED.register(server -> {
-      net.fabricmc.fabric.api.networking.v1.ServerLoginConnectionEvents.DISCONNECT.register(
-          (listener, owner) ->
-              owner.execute(() ->
-                  check(
-                      LoginFlow.get(listener) == null,
-                      "Disconnected Login retained its authentication flow")));
       var mod =
           FabricLoader.getInstance()
               .getEntrypointContainers("server", DedicatedServerModInitializer.class)

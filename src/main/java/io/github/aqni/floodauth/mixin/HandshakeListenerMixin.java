@@ -20,10 +20,7 @@ abstract class HandshakeListenerMixin {
   @Inject(method = "beginLogin", at = @At("HEAD"))
   private void floodauth$destination(
       ClientIntentionPacket packet, boolean transferred, CallbackInfo ci) {
-    connection
-        .getPacketContext()
-        .set(
-            ConnectionContext.DESTINATION,
-            InetSocketAddress.createUnresolved(packet.hostName(), packet.port()));
+    ConnectionContext.of(connection).destination =
+        InetSocketAddress.createUnresolved(packet.hostName(), packet.port());
   }
 }

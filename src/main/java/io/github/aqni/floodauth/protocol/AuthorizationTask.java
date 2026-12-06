@@ -6,9 +6,6 @@ import module java.base;
 
 import io.github.aqni.floodauth.auth.LoginTicket;
 import io.github.aqni.floodauth.auth.XboxAuthorization;
-import io.github.aqni.floodauth.mixin.ConfigurationAccess;
-import net.fabricmc.fabric.api.networking.v1.ServerConfigurationConnectionEvents;
-import net.fabricmc.fabric.api.networking.v1.context.PacketContext;
 import net.minecraft.core.Holder;
 import net.minecraft.network.Connection;
 import net.minecraft.network.DisconnectionDetails;
@@ -27,7 +24,7 @@ import net.minecraft.server.network.ConfigurationTask;
 import net.minecraft.server.network.ServerCommonPacketListenerImpl;
 import net.minecraft.server.network.ServerConfigurationPacketListenerImpl;
 
-/** A Fabric early task: C1 transfers instead of completing into world configuration. */
+/** The sole vanilla Configuration task for a connection awaiting Xbox authorization. */
 public final class AuthorizationTask implements ConfigurationTask {
   private static final Identifier CANCEL = Identifier.fromNamespaceAndPath("floodauth", "cancel");
   private static final int DISCONNECT_PING = 0xF100DA;
@@ -49,25 +46,15 @@ public final class AuthorizationTask implements ConfigurationTask {
   private long deadline = afterSeconds(10);
   private DisconnectionDetails disconnectReason;
 
-  public static void register(XboxAuthorization authorizations, LoginTicket tickets) {
-    ServerConfigurationConnectionEvents.BEFORE_CONFIGURE.register((listener, server) -> {
-      if (ConnectionContext.method(listener) == ConnectionContext.Method.AUTHORIZATION)
-        listener.addTask(new AuthorizationTask(server, listener, authorizations, tickets));
-    });
-    ServerConfigurationConnectionEvents.DISCONNECT.register((listener, server) -> {
-      var task = get(listener);
-      if (task != null) task.authorization.cancel(true);
-    });
-  }
-
-  private AuthorizationTask(
+  AuthorizationTask(
       MinecraftServer server,
+      Connection connection,
       ServerConfigurationPacketListenerImpl listener,
       XboxAuthorization authorizations,
       LoginTicket tickets) {
     this.server = server;
     this.listener = listener;
-    this.connection = listener.getPacketContext().orElseThrow(PacketContext.CONNECTION);
+    this.connection = connection;
     this.tickets = tickets;
     authorization =
         new FutureTask<>(
@@ -144,7 +131,7 @@ public final class AuthorizationTask implements ConfigurationTask {
   }
 
   private void handoff(byte[] credential) {
-    var address = listener.getPacketContext().orElseThrow(ConnectionContext.DESTINATION);
+    var address = Objects.requireNonNull(ConnectionContext.of(connection).destination);
     phase = Phase.TRANSFERRING;
     deadline = afterSeconds(5);
     listener.send(
@@ -215,11 +202,17 @@ public final class AuthorizationTask implements ConfigurationTask {
 
   private static final Type TYPE = new Type("floodauth:authorization");
 
+  public interface Owner {
+    void floodauth$startAuthorization(AuthorizationTask task);
+
+    AuthorizationTask floodauth$authorizationTask();
+  }
+
+  public void close() {
+    authorization.cancel(true);
+  }
+
   public static AuthorizationTask get(ServerCommonPacketListenerImpl listener) {
-    return listener instanceof ServerConfigurationPacketListenerImpl configuration
-            && ((ConfigurationAccess) configuration).floodauth$currentTask()
-                instanceof AuthorizationTask task
-        ? task
-        : null;
+    return listener instanceof Owner owner ? owner.floodauth$authorizationTask() : null;
   }
 }

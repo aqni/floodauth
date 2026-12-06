@@ -7,7 +7,7 @@ A server-side Fabric mod for Java session authentication and Xbox sign-in throug
 ## Installation
 
 1. Set up a Minecraft Java Edition server with Fabric Loader.
-2. Place the FloodAuth, Fabric API, and Floodgate JARs in the server's `mods/` directory.
+2. Place FloodAuth and Floodgate in the server's `mods/` directory. Install Fabric API as required by Floodgate.
 3. Set `accepts-transfers=true` in `server.properties`, then restart the server.
 
 FloodAuth creates `config/floodauth.properties` on first startup. The bundled Microsoft application ID is ready to use; restart the server after changing settings.

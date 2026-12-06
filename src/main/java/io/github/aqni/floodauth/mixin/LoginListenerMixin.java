@@ -5,17 +5,19 @@ import module java.base;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.authlib.GameProfile;
+import io.github.aqni.floodauth.FloodAuthMod;
 import io.github.aqni.floodauth.protocol.ConnectionContext;
 import io.github.aqni.floodauth.protocol.LoginAccess;
 import io.github.aqni.floodauth.protocol.LoginCookies;
 import io.github.aqni.floodauth.protocol.LoginFlow;
-import net.fabricmc.fabric.api.networking.v1.context.PacketContextProvider;
 import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.PacketUtils;
 import net.minecraft.network.protocol.cookie.ServerboundCookieResponsePacket;
 import net.minecraft.network.protocol.login.ServerboundHelloPacket;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.network.ServerConfigurationPacketListenerImpl;
 import net.minecraft.server.network.ServerLoginPacketListenerImpl;
 import net.minecraft.util.StringUtil;
 import org.spongepowered.asm.mixin.Final;
@@ -30,12 +32,45 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /** Adapts native Login events to the connection's authentication flow. */
 @Mixin(ServerLoginPacketListenerImpl.class)
-abstract class LoginListenerMixin implements LoginAccess, PacketContextProvider {
+abstract class LoginListenerMixin implements LoginAccess {
   @Shadow @Final private MinecraftServer server;
   @Shadow @Final private Connection connection;
 
   @Shadow
   public abstract boolean isAcceptingMessages();
+
+  @Unique private volatile LoginFlow floodauth$flow;
+
+  @Override
+  public LoginFlow floodauth$flow() {
+    return floodauth$flow;
+  }
+
+  @Override
+  public ConnectionContext.Method floodauth$method() {
+    return ConnectionContext.of(connection).method;
+  }
+
+  @Inject(method = "<init>", at = @At("RETURN"))
+  private void floodauth$init(CallbackInfo ci) {
+    var mod = FloodAuthMod.instance();
+    if (mod != null)
+      floodauth$flow =
+          new LoginFlow(server, connection, (ServerLoginPacketListenerImpl) (Object) this, mod);
+  }
+
+  @Inject(method = "onDisconnect", at = @At("HEAD"))
+  private void floodauth$closed(CallbackInfo ci) {
+    var flow = floodauth$detachFlow();
+    if (flow != null) server.execute(flow::close);
+  }
+
+  @Unique
+  private LoginFlow floodauth$detachFlow() {
+    var flow = floodauth$flow;
+    floodauth$flow = null;
+    return flow;
+  }
 
   @Shadow private GameProfile authenticatedProfile;
 
@@ -45,9 +80,22 @@ abstract class LoginListenerMixin implements LoginAccess, PacketContextProvider 
   @Invoker("finishLoginAndWaitForClient")
   protected abstract void floodauth$finishLogin(GameProfile profile);
 
+  @WrapOperation(
+      method = "handleLoginAcknowledgement",
+      at =
+          @At(
+              value = "INVOKE",
+              target =
+                  "Lnet/minecraft/server/network/ServerConfigurationPacketListenerImpl;startConfiguration()V"))
+  private void floodauth$configuration(
+      ServerConfigurationPacketListenerImpl listener, Operation<Void> original) {
+    var flow = floodauth$detachFlow();
+    if (flow == null || !flow.finishLogin(listener)) original.call(listener);
+  }
+
   @WrapMethod(method = "handleHello")
   private void floodauth$selectLogin(ServerboundHelloPacket packet, Operation<Void> original) {
-    var flow = LoginFlow.get(this);
+    var flow = floodauth$flow;
     if (flow == null) {
       original.call(packet);
       return;
@@ -73,7 +121,7 @@ abstract class LoginListenerMixin implements LoginAccess, PacketContextProvider 
               value = "INVOKE",
               target = "Lnet/minecraft/server/MinecraftServer;usesAuthentication()Z"))
   private boolean floodauth$requireEncryption(boolean original) {
-    return LoginFlow.get(this) != null || original;
+    return floodauth$flow != null || original;
   }
 
   @ModifyArg(
@@ -85,14 +133,14 @@ abstract class LoginListenerMixin implements LoginAccess, PacketContextProvider 
                   "Lnet/minecraft/network/protocol/login/ClientboundHelloPacket;<init>(Ljava/lang/String;[B[BZ)V"),
       index = 3)
   private boolean floodauth$selectAuthentication(boolean original) {
-    var method = ConnectionContext.method(this);
+    var method = floodauth$method();
     return method == null ? original : method == ConnectionContext.Method.MOJANG;
   }
 
   @Override
   @Unique
   public void floodauth$acceptProfile(GameProfile profile) {
-    if (ConnectionContext.method(this) == ConnectionContext.Method.AUTHORIZATION) {
+    if (floodauth$method() == ConnectionContext.Method.AUTHORIZATION) {
       authenticatedProfile = profile;
       // C1 never enters VERIFYING. Compression is optional and left disabled here.
       floodauth$finishLogin(profile);
@@ -109,7 +157,7 @@ abstract class LoginListenerMixin implements LoginAccess, PacketContextProvider 
       ci.cancel();
       return;
     }
-    var flow = LoginFlow.get(this);
+    var flow = floodauth$flow;
     if (flow == null) return;
     PacketUtils.ensureRunningOnSameThread(
         packet, (ServerLoginPacketListenerImpl) (Object) this, server.packetProcessor());

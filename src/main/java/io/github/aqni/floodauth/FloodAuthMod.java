@@ -4,8 +4,6 @@ import module java.base;
 
 import io.github.aqni.floodauth.auth.LoginTicket;
 import io.github.aqni.floodauth.auth.XboxAuthorization;
-import io.github.aqni.floodauth.protocol.AuthorizationTask;
-import io.github.aqni.floodauth.protocol.LoginFlow;
 import net.fabricmc.api.DedicatedServerModInitializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -14,7 +12,18 @@ import org.slf4j.LoggerFactory;
 public final class FloodAuthMod implements DedicatedServerModInitializer {
   public static final Logger LOGGER = LoggerFactory.getLogger("floodauth");
 
+  private static FloodAuthMod instance;
+
+  public static FloodAuthMod instance() {
+    return instance;
+  }
+
   private LoginTicket tickets;
+  private XboxAuthorization authorizations;
+
+  public XboxAuthorization authorizations() {
+    return authorizations;
+  }
 
   @Override
   public void onInitializeServer() {
@@ -26,9 +35,8 @@ public final class FloodAuthMod implements DedicatedServerModInitializer {
     } catch (GeneralSecurityException error) {
       throw new IllegalStateException("Cannot initialize login signing key", error);
     }
-    var authorizations = new XboxAuthorization(settings.clientId().toString());
-    LoginFlow.register(tickets);
-    AuthorizationTask.register(authorizations, tickets);
+    authorizations = new XboxAuthorization(settings.clientId().toString());
+    instance = this;
     LOGGER.info(
         "Device Code authentication enabled; scope={}, automatic polling", XboxAuthorization.SCOPE);
   }

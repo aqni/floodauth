@@ -5,16 +5,11 @@ import static io.github.aqni.floodauth.FloodAuthMod.LOGGER;
 import module java.base;
 
 import com.mojang.authlib.GameProfile;
-import io.github.aqni.floodauth.auth.LoginTicket;
+import io.github.aqni.floodauth.FloodAuthMod;
 import io.github.aqni.floodauth.profile.ProfileDiagnostics;
 import io.github.aqni.floodauth.profile.ProfileResolution;
 import io.github.aqni.floodauth.profile.XuidProfileResolver;
 import io.github.aqni.floodauth.protocol.ConnectionContext.Method;
-import net.fabricmc.fabric.api.networking.v1.ServerConfigurationConnectionEvents;
-import net.fabricmc.fabric.api.networking.v1.ServerLoginConnectionEvents;
-import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
-import net.fabricmc.fabric.api.networking.v1.context.PacketContext;
-import net.fabricmc.fabric.api.networking.v1.context.PacketContextProvider;
 import net.minecraft.core.UUIDUtil;
 import net.minecraft.network.Connection;
 import net.minecraft.network.PacketSendListener;
@@ -26,6 +21,7 @@ import net.minecraft.network.protocol.login.ClientboundLoginDisconnectPacket;
 import net.minecraft.network.protocol.login.ServerboundHelloPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.network.ServerConfigurationPacketListenerImpl;
 import net.minecraft.server.network.ServerLoginPacketListenerImpl;
 import net.minecraft.util.Util;
 
@@ -35,8 +31,6 @@ import net.minecraft.util.Util;
  * published method and submits Cookie requests/result acceptance back to that thread.
  */
 public final class LoginFlow {
-  private static final PacketContext.Key<LoginFlow> FLOW =
-      PacketContext.key(Identifier.fromNamespaceAndPath("floodauth", "flow"));
   private static final int SELECTION_SECONDS = 10;
   private static final int TICKET_SECONDS = 5;
   private static final int RESOLUTION_SECONDS = 10;
@@ -46,54 +40,34 @@ public final class LoginFlow {
   private final MinecraftServer server;
   private final Connection connection;
   private final ServerLoginPacketListenerImpl listener;
-  private final LoginTicket tickets;
+  private final FloodAuthMod mod;
   private boolean disconnecting;
   private long deadline;
   private CompletableFuture<Method> selection;
   private CookieRequest cookie;
   private final CompletableFuture<GameProfile> authentication = new CompletableFuture<>();
 
-  public static void register(LoginTicket tickets) {
-    ServerLoginConnectionEvents.INIT.register((listener, server) ->
-        listener.getPacketContext().set(FLOW, new LoginFlow(server, listener, tickets)));
-    ServerLoginConnectionEvents.DISCONNECT.register((listener, server) -> {
-      var flow = get(listener);
-      if (flow != null) server.execute(flow::close);
-    });
-    ServerConfigurationConnectionEvents.BEFORE_CONFIGURE.register((listener, server) -> {
-      var context = listener.getPacketContext();
-      var flow = context.get(FLOW);
-      context.set(FLOW, null);
-      if (flow != null) server.execute(flow::close);
-      if (context.get(ConnectionContext.METHOD) == Method.RESTORE) {
-        ProfileDiagnostics.log("configuration", listener.getOwner());
-        listener.send(new ClientboundStoreCookiePacket(LoginCookies.METHOD, new byte[0]));
-      }
-    });
-    ServerPlayConnectionEvents.JOIN.register((listener, sender, server) -> {
-      if (ConnectionContext.method(listener) == Method.RESTORE)
-        ProfileDiagnostics.log("joined", listener.getPlayer().getGameProfile());
-    });
-  }
-
-  private LoginFlow(
-      MinecraftServer server, ServerLoginPacketListenerImpl listener, LoginTicket tickets) {
+  public LoginFlow(
+      MinecraftServer server,
+      Connection connection,
+      ServerLoginPacketListenerImpl listener,
+      FloodAuthMod mod) {
     this.server = server;
-    this.connection = listener.getPacketContext().orElseThrow(PacketContext.CONNECTION);
+    this.connection = connection;
     this.listener = listener;
-    this.tickets = tickets;
+    this.mod = mod;
     authentication.whenCompleteAsync(this::accept, server);
   }
 
-  public static LoginFlow get(PacketContextProvider listener) {
-    return listener.getPacketContext().get(FLOW);
+  public static LoginFlow get(ServerLoginPacketListenerImpl listener) {
+    return ((LoginAccess) listener).floodauth$flow();
   }
 
   /** Returns true when vanilla may process this Hello. */
   public boolean select(ServerboundHelloPacket hello) {
     requireCurrent();
     if (selection != null) throw new IllegalStateException("Unexpected Hello");
-    if (ConnectionContext.method(listener) != null) return true;
+    if (ConnectionContext.of(connection).method != null) return true;
     var resolver = server.services().nameToIdCache();
     boolean online = server.usesAuthentication();
     deadline = afterSeconds(SELECTION_SECONDS);
@@ -125,7 +99,7 @@ public final class LoginFlow {
                 checkDeadline();
                 selection = null;
                 deadline = 0;
-                connection.getPacketContext().set(ConnectionContext.METHOD, selected);
+                ConnectionContext.of(connection).method = selected;
                 listener.handleHello(hello);
               } catch (RuntimeException failure) {
                 fail(failure);
@@ -161,7 +135,7 @@ public final class LoginFlow {
 
   /** Called only by vanilla's authentication thread; no mutable flow state is written here. */
   public ProfileResolution authenticate(String name) {
-    var method = ConnectionContext.method(listener);
+    var method = ConnectionContext.of(connection).method;
     if (method == Method.AUTHORIZATION)
       return new ProfileResolution.Resolved(UUIDUtil.createOfflineProfile(name));
     if (method != Method.RESTORE)
@@ -177,7 +151,7 @@ public final class LoginFlow {
               .thenCompose(response -> response)
               .get(TICKET_SECONDS, TimeUnit.SECONDS);
       if (encoded == null) throw new IllegalStateException("Missing login ticket");
-      var ticket = tickets.verify(encoded);
+      var ticket = mod.tickets().verify(encoded);
       return ((XuidProfileResolver) server.services().profileResolver())
           .floodauth$fetchByNameAndXuid(ticket.gamertag(), ticket.xuid());
     } catch (InterruptedException error) {
@@ -211,7 +185,7 @@ public final class LoginFlow {
       if (error != null) throw new CompletionException(error);
       checkDeadline();
       deadline = 0;
-      if (ConnectionContext.method(listener) == Method.RESTORE)
+      if (ConnectionContext.of(connection).method == Method.RESTORE)
         ProfileDiagnostics.log("accepted", profile);
       ((LoginAccess) listener).floodauth$acceptProfile(profile);
     } catch (RuntimeException failure) {
@@ -246,8 +220,25 @@ public final class LoginFlow {
         PacketSendListener.thenRun(() -> connection.disconnect(message)));
   }
 
-  private void close() {
-    if (get(listener) == this) listener.getPacketContext().set(FLOW, null);
+  /** Releases Login resources and starts C1's task if this connection needs Xbox authorization. */
+  public boolean finishLogin(ServerConfigurationPacketListenerImpl configuration) {
+    close();
+    var method = ConnectionContext.of(connection).method;
+    if (method == Method.AUTHORIZATION) {
+      ((AuthorizationTask.Owner) configuration)
+          .floodauth$startAuthorization(
+              new AuthorizationTask(
+                  server, connection, configuration, mod.authorizations(), mod.tickets()));
+      return true;
+    }
+    if (method == Method.RESTORE) {
+      ProfileDiagnostics.log("configuration", configuration.getOwner());
+      configuration.send(new ClientboundStoreCookiePacket(LoginCookies.METHOD, new byte[0]));
+    }
+    return false;
+  }
+
+  public void close() {
     authentication.cancel(false);
     deadline = 0;
     if (selection != null) selection.cancel(true);

@@ -12,6 +12,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
+import net.fabricmc.fabric.api.networking.v1.context.PacketContextProvider;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.network.Connection;
 import net.minecraft.server.MinecraftServer;
@@ -60,9 +61,6 @@ final class ServerLoginProbe {
       MinecraftServer server, List<LoginObservations.Operation> operations) {
     for (var player : server.getPlayerList().getPlayers()) {
       check(
-          LoginFlow.get(player.connection) == null,
-          "PLAY retained the Login listener through its context");
-      check(
           !FloodgateApi.getInstance().isFloodgatePlayer(player.getUUID()),
           "Java player was registered in Floodgate");
       check(
@@ -86,7 +84,7 @@ final class ServerLoginProbe {
                 check(
                     auth.getClass() == ServerConfigurationPacketListenerImpl.class,
                     "C1 Configuration listener was replaced by a subclass");
-                check(LoginFlow.get(auth) == null, "C1 authorization retained LoginFlow");
+
                 return new Pending(connection, true, "Authorizing");
               }
               return null;
@@ -124,7 +122,7 @@ final class ServerLoginProbe {
     resolutionHandled = false;
     var listener = (ServerLoginPacketListenerImpl) connection.getPacketListener();
     // Queue the marker behind any server-thread work submitted by this authenticator.
-    listener
+    ((PacketContextProvider) listener)
         .getPacketContext()
         .set(
             TestServerBootstrap.AUTHENTICATOR_FINISHED,

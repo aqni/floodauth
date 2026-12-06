@@ -1,11 +1,9 @@
 package io.github.aqni.floodauth.protocol;
 
 import java.net.InetSocketAddress;
-import net.fabricmc.fabric.api.networking.v1.context.PacketContext;
-import net.fabricmc.fabric.api.networking.v1.context.PacketContextProvider;
-import net.minecraft.resources.Identifier;
+import net.minecraft.network.Connection;
+import net.minecraft.server.network.ServerLoginPacketListenerImpl;
 
-/** Shared connection metadata, independent of Login waits and Configuration tasks. */
 public final class ConnectionContext {
   public enum Method {
     MOJANG,
@@ -13,22 +11,23 @@ public final class ConnectionContext {
     RESTORE
   }
 
-  public static final PacketContext.Key<InetSocketAddress> DESTINATION =
-      PacketContext.key(Identifier.fromNamespaceAndPath("floodauth", "destination"));
-  static final PacketContext.Key<Method> METHOD =
-      PacketContext.key(Identifier.fromNamespaceAndPath("floodauth", "method"));
-
-  private ConnectionContext() {}
-
-  public static Method method(PacketContextProvider listener) {
-    return listener.getPacketContext().get(METHOD);
+  public interface Holder {
+    ConnectionContext floodauth$context();
   }
 
-  /**
-   * Routing survives removal of the live flow, so late custom results never become Mojang results.
-   */
-  public static boolean customAuthentication(PacketContextProvider listener) {
-    var method = method(listener);
-    return method == Method.AUTHORIZATION || method == Method.RESTORE;
+  public InetSocketAddress destination;
+  public volatile Method method;
+
+  public static ConnectionContext of(Connection connection) {
+    return ((Holder) connection).floodauth$context();
+  }
+
+  public static Method method(ServerLoginPacketListenerImpl listener) {
+    return ((LoginAccess) listener).floodauth$method();
+  }
+
+  public static boolean customAuthentication(ServerLoginPacketListenerImpl listener) {
+    var selected = method(listener);
+    return selected == Method.AUTHORIZATION || selected == Method.RESTORE;
   }
 }
