@@ -25,25 +25,19 @@ import net.minecraft.network.chat.Component;
 final class LoginClient {
   private LoginClient() {}
 
-  static void verifyDialogText(ClientGameTestContext context, String status) {
+  static void verifySignInDialog(ClientGameTestContext context) {
     context.waitForScreen(DialogScreen.class);
+    context.waitTicks(10);
     context.runOnClient(c -> {
-      var body = findBody(c.gui.screen());
+      var original = c.gui.screen();
+      var body = findBody(original);
       check(body != null, "Missing sign-in instructions");
       String text = body.getString();
       int code = text.indexOf("TEST1234");
       int url = text.indexOf("https://microsoft.com/devicelogin");
       check(
-          code >= 0 && url > code && text.endsWith(status),
+          code >= 0 && url > code && text.contains("join automatically"),
           "Unexpected sign-in instructions: " + text);
-    });
-  }
-
-  static void verifyDialogActions(ClientGameTestContext context) {
-    context.waitTicks(10);
-    context.runOnClient(c -> {
-      var original = c.gui.screen();
-      var body = findBody(original);
       var link = findAction(body, ClickEvent.OpenUrl.class);
       check(
           link != null && link.uri().toString().equals("https://microsoft.com/devicelogin"),
@@ -96,16 +90,6 @@ final class LoginClient {
         check(
             c.gui.screen().getNarrationMessage().getString().contains(reason),
             "Unexpected disconnect reason: " + c.gui.screen().getNarrationMessage().getString()));
-  }
-
-  static void clickDialog(ClientGameTestContext context, String label) {
-    var original =
-        context.computeOnClient(c -> {
-          var screen = c.gui.screen();
-          check(click(screen, label), "Missing Dialog button: " + label);
-          return screen;
-        });
-    context.waitFor(c -> c.gui.screen() != original, 200);
   }
 
   private static <T extends ClickEvent> T findAction(Component message, Class<T> type) {

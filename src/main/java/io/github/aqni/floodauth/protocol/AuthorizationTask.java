@@ -52,7 +52,7 @@ public final class AuthorizationTask implements ConfigurationTask {
     }
   }
 
-  private record Checking(DeviceGrant grant, Future<XboxAuthorization.CheckResult> task)
+  private record Polling(DeviceGrant grant, Future<XboxAuthorization.PollResult> task)
       implements State {
     @Override
     public boolean expired() {
@@ -139,17 +139,19 @@ public final class AuthorizationTask implements ConfigurationTask {
       // Consume a completed authorization even when delivery was queued past its deadline.
       if (current instanceof Starting starting && starting.task().isDone())
         showPrompt(starting.task().get());
-      else if (current instanceof Checking checking && checking.task().isDone())
-        checked(checking.task().get());
+      else if (current instanceof Polling polling && polling.task().isDone())
+        handlePoll(polling.task().get());
       else if (current.expired()) {
         if (current instanceof Disconnecting ending) finishDisconnect(ending.details());
         else
           reject(
-              current instanceof AwaitingPoll || current instanceof Checking
+              current instanceof AwaitingPoll || current instanceof Polling
                   ? "Device code expired"
                   : "Connection timed out");
       } else if (current instanceof AwaitingPoll(var grant) && grant.pollDue()) {
-        state = new Checking(grant, submit(() -> authorizations.check(grant)));
+        var task = new FutureTask<>(() -> authorizations.poll(grant));
+        state = new Polling(grant, task);
+        Util.ioPool().execute(task);
       }
     } catch (GeneralSecurityException | IOException error) {
       LOGGER.error("Login ticket signing failed", error);
@@ -180,7 +182,7 @@ public final class AuthorizationTask implements ConfigurationTask {
             Holder.direct(AuthorizationDialog.create(grant.prompt(), CANCEL))));
   }
 
-  private void checked(XboxAuthorization.CheckResult result)
+  private void handlePoll(XboxAuthorization.PollResult result)
       throws GeneralSecurityException, IOException {
     switch (result) {
       case DeviceGrant next -> state = new AwaitingPoll(next);
@@ -239,13 +241,7 @@ public final class AuthorizationTask implements ConfigurationTask {
 
   private void cancelTask() {
     if (state instanceof Starting starting) starting.task().cancel(true);
-    else if (state instanceof Checking checking) checking.task().cancel(true);
-  }
-
-  private static <T> Future<T> submit(Callable<T> action) {
-    var task = new FutureTask<>(action);
-    Util.ioPool().execute(task);
-    return task;
+    else if (state instanceof Polling polling) polling.task().cancel(true);
   }
 
   private static long afterSeconds(int seconds) {

@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
+import io.github.aqni.floodauth.fixture.LocalAuthenticationClient;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -12,7 +13,6 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -49,7 +49,11 @@ class XboxAuthorizationTest {
                 .http2PlainDisabled(true));
     mock.start();
     client =
-        new XboxAuthorization(CLIENT_ID, this::localEndpoint, clock::get, Duration.ofSeconds(2));
+        new XboxAuthorization(
+            CLIENT_ID,
+            () -> new LocalAuthenticationClient(this::localEndpoint),
+            clock::get,
+            Duration.ofSeconds(2));
 
     mock.stubFor(
         post("/devicecode")
@@ -91,46 +95,39 @@ class XboxAuthorizationTest {
   }
 
   @Test
-  void waitingReturnsANewSnapshotWithoutChangingThePreviousCooldown() throws Exception {
-    begin();
-    var previous = grant;
-    tokenError("slow_down");
+  void aPendingPollPreservesThePromptAndOriginalExpiry() throws Exception {
+    var prompt = begin();
     advance(5);
-    var waiting = assertInstanceOf(XboxAuthorization.DeviceGrant.class, client.check(previous));
-    assertFalse(waiting.pollDue());
-    assertNotSame(previous, waiting);
-    assertEquals(previous.prompt(), waiting.prompt());
-    assertEquals(previous.remaining(), waiting.remaining());
-    assertFalse(waiting.toString().contains("secret-device-code"));
-    advance(5);
-    var cooldown = assertInstanceOf(XboxAuthorization.DeviceGrant.class, client.check(waiting));
-    assertSame(waiting, cooldown);
-    mock.verify(1, postRequestedFor(urlEqualTo("/token")));
-    var oldSnapshot = assertInstanceOf(XboxAuthorization.DeviceGrant.class, client.check(previous));
-    assertNotSame(previous, oldSnapshot);
-    mock.verify(2, postRequestedFor(urlEqualTo("/token")));
+    assertRescheduled();
+    assertEquals(prompt, grant.prompt());
+    assertEquals(Duration.ofSeconds(595), grant.remaining());
+    assertFalse(grant.toString().contains("secret-device-code"));
   }
 
   @Test
   void rejectsNonPositiveRequestTimeouts() {
-    java.util.function.UnaryOperator<URI> endpoints = this::localEndpoint;
     assertThrows(
         IllegalArgumentException.class,
-        () -> new XboxAuthorization(CLIENT_ID, endpoints, clock::get, Duration.ZERO));
+        () ->
+            new XboxAuthorization(
+                CLIENT_ID, XboxAuthorization::newClient, clock::get, Duration.ZERO));
     assertThrows(
         IllegalArgumentException.class,
-        () -> new XboxAuthorization(CLIENT_ID, endpoints, clock::get, Duration.ofSeconds(-1)));
+        () ->
+            new XboxAuthorization(
+                CLIENT_ID, XboxAuthorization::newClient, clock::get, Duration.ofSeconds(-1)));
     mock.verify(0, postRequestedFor(urlEqualTo("/devicecode")));
   }
 
   @Test
-  void interruptedOperationsNeverStartOrReturnCooldown() throws Exception {
+  void interruptedOperationsNeverSendRequests() throws Exception {
     begin();
     try {
       Thread.currentThread().interrupt();
       assertThrows(InterruptedException.class, client::begin);
+      advance(5);
       Thread.currentThread().interrupt();
-      assertThrows(InterruptedException.class, () -> client.check(grant));
+      assertThrows(InterruptedException.class, () -> client.poll(grant));
     } finally {
       Thread.interrupted();
     }
@@ -150,8 +147,8 @@ class XboxAuthorizationTest {
     assertEquals(
         Map.of("client_id", CLIENT_ID, "scope", "XboxLive.signin"),
         form(request.getBodyAsString()));
-    clock.addAndGet(Duration.ofSeconds(30).toNanos());
-    mock.verify(0, postRequestedFor(urlEqualTo("/token")));
+    assertFalse(grant.pollDue());
+    advance(5);
     assertRescheduled();
     assertEquals(
         Map.of(
@@ -162,26 +159,26 @@ class XboxAuthorizationTest {
             "grant_type",
             "urn:ietf:params:oauth:grant-type:device_code"),
         form(mock.findAll(postRequestedFor(urlEqualTo("/token"))).getFirst().getBodyAsString()));
-    assertCoolingDown();
+    assertFalse(grant.pollDue());
     mock.verify(1, postRequestedFor(urlEqualTo("/token")));
   }
 
   @Test
   void respectsInitialCooldownAndSlowDownWithoutSleeping() throws Exception {
     begin();
-    assertCoolingDown();
+    assertFalse(grant.pollDue());
     mock.verify(0, postRequestedFor(urlEqualTo("/token")));
     tokenError("slow_down");
     advance(5);
     assertRescheduled();
     advance(9);
-    assertCoolingDown();
+    assertFalse(grant.pollDue());
     mock.verify(1, postRequestedFor(urlEqualTo("/token")));
     advance(1);
     tokenError("authorization_pending");
     assertRescheduled();
     advance(9);
-    assertCoolingDown();
+    assertFalse(grant.pollDue());
   }
 
   @Test
@@ -196,7 +193,7 @@ class XboxAuthorizationTest {
     begin();
     authorize("XboxLive.signin");
     advance(5);
-    var result = assertInstanceOf(XboxAuthorization.Issued.class, check());
+    var result = assertInstanceOf(XboxAuthorization.Issued.class, poll());
     assertEquals(new XboxAuthorization.Issued(new Xuid(42), "MockXbox"), result);
     mock.verify(1, postRequestedFor(urlEqualTo("/token")));
     mock.verify(
@@ -233,19 +230,21 @@ class XboxAuthorizationTest {
             .getAsJsonObject();
     assertEquals(
         "error=invalid_grant, error_codes=[65001, 70000]",
-        XboxAuthorization.oauthDiagnostic(response));
+        AuthenticationDiagnostics.oauthDiagnostic(response));
     response.addProperty("error", "secret-device-code\r\nforged log line");
     response.add(
         "error_codes",
         com.google.gson.JsonParser.parseString(
             "[\"secret\",null,{},[],1.5,-1,2147483648,70000,65001]"));
     assertEquals(
-        "error=unrecognized, error_codes=[70000]", XboxAuthorization.oauthDiagnostic(response));
+        "error=unrecognized, error_codes=[70000]",
+        AuthenticationDiagnostics.oauthDiagnostic(response));
     response.addProperty("error_codes", "secret-provider-text");
-    assertEquals("error=unrecognized, error_codes=[]", XboxAuthorization.oauthDiagnostic(response));
+    assertEquals(
+        "error=unrecognized, error_codes=[]", AuthenticationDiagnostics.oauthDiagnostic(response));
     assertEquals(
         "error=unrecognized, error_codes=[]",
-        XboxAuthorization.oauthDiagnostic(new com.google.gson.JsonObject()));
+        AuthenticationDiagnostics.oauthDiagnostic(new com.google.gson.JsonObject()));
   }
 
   @Test
@@ -264,7 +263,7 @@ class XboxAuthorizationTest {
                            "device_code":"secret-device-code","correlation_id":"secret-correlation-id"}
                           """)));
       advance(5);
-      var failure = assertThrows(XboxAuthorization.Failure.class, this::check);
+      var failure = assertThrows(XboxAuthorization.Failure.class, this::poll);
       assertEquals("Microsoft authorization failed", failure.getMessage());
       assertNull(failure.getCause());
       assertEquals(
@@ -279,7 +278,7 @@ class XboxAuthorizationTest {
       begin();
       authorize("XboxLive.signin");
       advance(5);
-      assertEquals(new XboxAuthorization.Issued(new Xuid(42), "MockXbox"), check());
+      assertEquals(new XboxAuthorization.Issued(new Xuid(42), "MockXbox"), poll());
       mock.verify(2, postRequestedFor(urlEqualTo("/devicecode")));
       mock.verify(
           1,
@@ -293,7 +292,7 @@ class XboxAuthorizationTest {
   void pendingSlowDownAndCooldownAreNotLoggedAsFailures() throws Exception {
     try (var logs = new OAuthLogs()) {
       begin();
-      assertCoolingDown();
+      assertFalse(grant.pollDue());
       advance(5);
       assertRescheduled();
       tokenError("slow_down");
@@ -359,7 +358,7 @@ class XboxAuthorizationTest {
                            "Redirect":"https://example.invalid/secret","Token":"secret-token"}
                           """)));
       advance(5);
-      var failure = assertThrows(XboxAuthorization.Failure.class, this::check);
+      var failure = assertThrows(XboxAuthorization.Failure.class, this::poll);
       assertEquals(
           "Authentication service rejected the request",
           failure.getMessage(),
@@ -390,7 +389,7 @@ class XboxAuthorizationTest {
           List.of(
               "Authentication HTTP failure: stage=token, status=429, jsonValid=false, error=unrecognized, error_codes=[]"),
           logs.messages);
-      assertCoolingDown();
+      assertFalse(grant.pollDue());
       assertEquals(1, logs.messages.size());
     }
   }
@@ -431,9 +430,9 @@ class XboxAuthorizationTest {
         List.of("\"secret\\nforged\"", "null", "{}", "-1", "1.5", "4294967296", "1e4")) {
       var json =
           com.google.gson.JsonParser.parseString("{\"XErr\":" + value + "}").getAsJsonObject();
-      assertEquals("xerr=unrecognized", XboxHttp.xboxDiagnostic(json));
+      assertEquals("xerr=unrecognized", AuthenticationDiagnostics.xboxDiagnostic(json));
     }
-    assertEquals("xerr=unrecognized", XboxHttp.xboxDiagnostic(null));
+    assertEquals("xerr=unrecognized", AuthenticationDiagnostics.xboxDiagnostic(null));
   }
 
   @Test
@@ -501,7 +500,7 @@ class XboxAuthorizationTest {
       begin();
       tokenError(error.getKey());
       advance(5);
-      var failure = assertThrows(XboxAuthorization.Failure.class, this::check);
+      var failure = assertThrows(XboxAuthorization.Failure.class, this::poll);
       assertEquals(error.getValue(), failure.getMessage());
       assertFalse(failure.toString().contains("secret-provider-text"));
     }
@@ -561,11 +560,11 @@ class XboxAuthorizationTest {
     advance(5);
     assertRescheduled();
     advance(9);
-    assertCoolingDown();
+    assertFalse(grant.pollDue());
     mock.verify(1, postRequestedFor(urlEqualTo("/token")));
     advance(1);
     authorize("XboxLive.signin");
-    assertInstanceOf(XboxAuthorization.Issued.class, check());
+    assertInstanceOf(XboxAuthorization.Issued.class, poll());
   }
 
   @Test
@@ -577,7 +576,7 @@ class XboxAuthorizationTest {
     advance(90);
     assertRescheduled();
     advance(89);
-    assertCoolingDown();
+    assertFalse(grant.pollDue());
     advance(1);
     assertRescheduled();
   }
@@ -590,7 +589,7 @@ class XboxAuthorizationTest {
     advance(5);
     assertRescheduled();
     advance(29);
-    assertCoolingDown();
+    assertFalse(grant.pollDue());
     advance(1);
     authorize("XboxLive.signin");
     mock.stubFor(post("/xsts").willReturn(aResponse().withStatus(503)));
@@ -612,10 +611,10 @@ class XboxAuthorizationTest {
   }
 
   @Test
-  void requestTimeoutDoesNotBlockOrStartAutomaticRetries() throws Exception {
+  void timedOutPollSchedulesBackoffWithoutCallingXbox() throws Exception {
     begin();
     mock.stubFor(post("/token").willReturn(okJson(token("XboxLive.signin")).withFixedDelay(5000)));
-    var query = new FutureTask<>(this::check);
+    var query = new FutureTask<>(this::poll);
     var pendingAtToken = new AtomicBoolean();
     beforeResponse("/token", () -> pendingAtToken.set(!query.isDone()));
     advance(5);
@@ -629,8 +628,9 @@ class XboxAuthorizationTest {
               "Authentication HTTP failure: stage=token, outcome=transport_error, exception=java.net.http.HttpTimeoutException"),
           logs.messages);
     }
-    assertCoolingDown();
+    assertFalse(grant.pollDue());
     advance(10);
+    assertTrue(grant.pollDue());
     mock.verify(1, postRequestedFor(urlEqualTo("/token")));
     mock.verify(0, postRequestedFor(urlEqualTo("/user")));
   }
@@ -683,8 +683,8 @@ class XboxAuthorizationTest {
                           + "\"}]}]}")));
     }
     advance(5);
-    var firstResult = executor.submit(this::check);
-    var secondResult = executor.submit(() -> client.check(second));
+    var firstResult = executor.submit(this::poll);
+    var secondResult = executor.submit(() -> client.poll(second));
     assertEquals(
         new XboxAuthorization.Issued(new Xuid(42), "PlayerA"),
         firstResult.get(5, TimeUnit.SECONDS));
@@ -737,7 +737,7 @@ class XboxAuthorizationTest {
                       """
                           .formatted(xuid))));
       advance(5);
-      assertEquals(new XboxAuthorization.Issued(xuid, "MockXbox"), check());
+      assertEquals(new XboxAuthorization.Issued(xuid, "MockXbox"), poll());
     }
   }
 
@@ -808,23 +808,16 @@ class XboxAuthorizationTest {
     return grant.prompt();
   }
 
-  private XboxAuthorization.CheckResult check() throws InterruptedException {
-    var result = client.check(grant);
+  private XboxAuthorization.PollResult poll() throws InterruptedException {
+    var result = client.poll(grant);
     if (result instanceof XboxAuthorization.DeviceGrant next) grant = next;
     return result;
   }
 
   private void assertRescheduled() throws InterruptedException {
     assertTrue(grant.pollDue());
-    var previous = grant;
-    assertInstanceOf(XboxAuthorization.DeviceGrant.class, check());
-    assertNotSame(previous, grant);
+    assertInstanceOf(XboxAuthorization.DeviceGrant.class, poll());
     assertFalse(grant.pollDue());
-  }
-
-  private void assertCoolingDown() throws InterruptedException {
-    assertFalse(grant.pollDue());
-    assertSame(grant, check());
   }
 
   private void beforeResponse(String path, Runnable action) {
@@ -850,14 +843,19 @@ class XboxAuthorizationTest {
         });
     begin();
     advance(5);
-    var request = executor.submit(this::check);
+    var interrupted = new CountDownLatch(1);
+    var request =
+        executor.submit(() -> {
+          try {
+            poll();
+          } catch (InterruptedException expected) {
+            interrupted.countDown();
+          }
+        });
     try {
       assertTrue(started.await(5, TimeUnit.SECONDS), "Request never reached " + path);
       assertTrue(request.cancel(true));
-      assertThrows(CancellationException.class, request::get);
-      executor.shutdown();
-      assertTrue(
-          executor.awaitTermination(5, TimeUnit.SECONDS), "HTTP worker ignored interruption");
+      assertTrue(interrupted.await(5, TimeUnit.SECONDS), "Poll did not propagate interruption");
     } finally {
       release.countDown();
     }
@@ -922,7 +920,7 @@ class XboxAuthorizationTest {
   }
 
   private void assertFailure(String message) {
-    var error = assertThrows(XboxAuthorization.Failure.class, this::check);
+    var error = assertThrows(XboxAuthorization.Failure.class, this::poll);
     assertEquals(message, error.getMessage());
   }
 

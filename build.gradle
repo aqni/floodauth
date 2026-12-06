@@ -68,6 +68,10 @@ fabricApi.configureTests {
 	eula = true
 }
 
+// Both HTTP test suites route SDK requests to their local fixtures.
+sourceSets.test.java.srcDir 'src/testFixtures/java'
+sourceSets.gametest.java.srcDir 'src/testFixtures/java'
+
 def gametestJar = tasks.register('gametestJar', Jar) {
 	from sourceSets.gametest.output
 	archiveClassifier = 'gametest'

@@ -1,20 +1,26 @@
 package io.github.aqni.floodauth.auth;
 
-import static io.github.aqni.floodauth.auth.XboxHttp.Stage.*;
+import static io.github.aqni.floodauth.FloodAuthMod.LOGGER;
 
 import module java.base;
 
-import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
-import io.github.aqni.floodauth.auth.XboxHttp.Response;
+import com.google.gson.JsonParser;
 import net.lenni0451.commons.gson.elements.GsonObject;
+import net.lenni0451.commons.httpclient.HttpClient;
+import net.lenni0451.commons.httpclient.HttpResponse;
 import net.lenni0451.commons.httpclient.content.impl.URLEncodedFormContent;
+import net.lenni0451.commons.httpclient.requests.HttpRequest;
 import net.lenni0451.commons.httpclient.requests.impl.PostRequest;
+import net.lenni0451.commons.httpclient.retry.RetryAction;
+import net.lenni0451.commons.httpclient.retry.RetryConfig;
+import net.raphimc.minecraftauth.MinecraftAuth;
 import net.raphimc.minecraftauth.msa.data.MsaConstants;
 import net.raphimc.minecraftauth.msa.data.MsaEnvironment;
 import net.raphimc.minecraftauth.msa.model.MsaApplicationConfig;
 import net.raphimc.minecraftauth.msa.model.MsaToken;
 import net.raphimc.minecraftauth.msa.request.MsaDeviceCodeRequest;
+import net.raphimc.minecraftauth.util.http.responsehandler.JsonHttpResponseHandler;
 import net.raphimc.minecraftauth.xbl.data.XblConstants;
 import net.raphimc.minecraftauth.xbl.request.XblUserAuthenticateRequest;
 import net.raphimc.minecraftauth.xbl.request.XblUserProfileSettingsRequest;
@@ -28,29 +34,9 @@ public final class XboxAuthorization {
   private static final Duration OPERATION_TIMEOUT = Duration.ofSeconds(10);
   private static final Set<String> VERIFICATION_HOSTS =
       Set.of("microsoft.com", "www.microsoft.com", "login.microsoftonline.com", "login.live.com");
-  private static final Set<String> OAUTH_ERRORS =
-      Set.of(
-          "authorization_pending",
-          "slow_down",
-          "authorization_declined",
-          "access_denied",
-          "expired_token",
-          "bad_verification_code",
-          "code_expired",
-          "invalid_grant",
-          "invalid_client",
-          "invalid_scope",
-          "unauthorized_client",
-          "unsupported_grant_type",
-          "invalid_request",
-          "interaction_required",
-          "consent_required",
-          "login_required",
-          "server_error",
-          "temporarily_unavailable");
 
-  static UnaryOperator<URI> microsoftEndpoints() {
-    return UnaryOperator.identity();
+  static HttpClient newClient() {
+    return MinecraftAuth.createHttpClient("FloodAuth");
   }
 
   public record Prompt(String userCode, URI verificationUri) {}
@@ -59,7 +45,7 @@ public final class XboxAuthorization {
    * Immutable authorization snapshot; exposes the prompt and remaining lifetime, never the device
    * secret.
    */
-  public static final class DeviceGrant implements CheckResult {
+  public static final class DeviceGrant implements PollResult {
     private final Prompt prompt;
     private final String deviceCode;
     private final long expiresAtNanos;
@@ -100,9 +86,9 @@ public final class XboxAuthorization {
     }
   }
 
-  public sealed interface CheckResult permits Issued, DeviceGrant {}
+  public sealed interface PollResult permits Issued, DeviceGrant {}
 
-  public record Issued(Xuid xuid, String gamertag) implements CheckResult {}
+  public record Issued(Xuid xuid, String gamertag) implements PollResult {}
 
   /** Only local messages are exposed to clients; raw responses and credentials are never logged. */
   public static final class Failure extends RuntimeException {
@@ -126,19 +112,23 @@ public final class XboxAuthorization {
 
   private final MsaApplicationConfig application;
   private final LongSupplier clock;
-  private final XboxHttp http;
+  private final Supplier<HttpClient> clients;
+  private final Duration requestTimeout;
 
   public XboxAuthorization(String clientId) {
-    this(clientId, microsoftEndpoints(), System::nanoTime, REQUEST_TIMEOUT);
+    this(clientId, XboxAuthorization::newClient, System::nanoTime, REQUEST_TIMEOUT);
   }
 
   XboxAuthorization(
-      String clientId, UnaryOperator<URI> endpoints, LongSupplier clock, Duration requestTimeout) {
+      String clientId, Supplier<HttpClient> clients, LongSupplier clock, Duration requestTimeout) {
     application =
         new MsaApplicationConfig(UUID.fromString(clientId).toString(), SCOPE)
             .withEnvironment(MsaEnvironment.MICROSOFT_ONLINE_CONSUMERS);
     this.clock = clock;
-    http = new XboxHttp(clock, requestTimeout, endpoints);
+    if (!requestTimeout.isPositive())
+      throw new IllegalArgumentException("requestTimeout must be positive");
+    this.requestTimeout = requestTimeout;
+    this.clients = clients;
   }
 
   /**
@@ -149,9 +139,9 @@ public final class XboxAuthorization {
   public DeviceGrant begin() throws InterruptedException {
     long requestedAt = clock.getAsLong();
     long deadline = requestedAt + OPERATION_TIMEOUT.toNanos();
-    var exchange = http.until(deadline);
+    var exchange = new Exchange(deadline);
     try {
-      var response = exchange.send(DEVICE_CODE, new MsaDeviceCodeRequest(application));
+      var response = exchange.send("devicecode", new MsaDeviceCodeRequest(application));
       var json = response.requireSuccess();
       String deviceCode = json.reqString("device_code");
       String userCode = json.reqString("user_code");
@@ -186,23 +176,19 @@ public final class XboxAuthorization {
   }
 
   /**
-   * Checks this snapshot once, bounded by its lifetime and the service operation limit. A pending
-   * result carries the earliest time for the next poll.
+   * Polls once after the scheduler observes {@link DeviceGrant#pollDue()}. A pending result carries
+   * the earliest time for the next poll.
    *
    * @throws InterruptedException if the caller interrupts this blocking operation
    */
-  public CheckResult check(DeviceGrant grant) throws InterruptedException {
+  public PollResult poll(DeviceGrant grant) throws InterruptedException {
     long now = clock.getAsLong();
     if (now - grant.expiresAtNanos >= 0) {
       throw failure("Device code expired");
     }
-    XboxHttp.ensureNotInterrupted();
-    if (!grant.pollDue()) {
-      return grant;
-    }
 
     long remaining = Math.min(grant.expiresAtNanos - now, OPERATION_TIMEOUT.toNanos());
-    var exchange = http.until(now + remaining);
+    var exchange = new Exchange(now + remaining);
     try {
       Response response;
       try {
@@ -217,7 +203,7 @@ public final class XboxAuthorization {
                     GRANT_TYPE,
                     "device_code",
                     grant.deviceCode)));
-        response = exchange.send(TOKEN, request);
+        response = exchange.send("token", request);
       } catch (Failure error) {
         // Only failures of the token request can return a retry snapshot.
         exchange.ensureActive();
@@ -267,31 +253,6 @@ public final class XboxAuthorization {
         });
   }
 
-  /** Bounded allowlisted fields only; never include descriptions, URLs, IDs or raw JSON. */
-  static String oauthDiagnostic(JsonObject response) {
-    String error = "unrecognized";
-    if (response.get("error") instanceof com.google.gson.JsonPrimitive value
-        && value.isString()
-        && OAUTH_ERRORS.contains(value.getAsString())) {
-      error = value.getAsString();
-    }
-    var codes = new ArrayList<Integer>();
-    if (response.get("error_codes") instanceof JsonArray values) {
-      for (int i = 0; i < Math.min(values.size(), 8); i++) {
-        if (!(values.get(i) instanceof com.google.gson.JsonPrimitive value) || !value.isNumber())
-          continue;
-        String digits = value.getAsString();
-        if (!digits.matches("[0-9]{1,10}")) continue;
-        try {
-          codes.add(Integer.parseInt(digits));
-        } catch (NumberFormatException ignored) {
-          // Out-of-range values are not useful Microsoft diagnostic codes.
-        }
-      }
-    }
-    return "error=" + error + ", error_codes=" + codes;
-  }
-
   private DeviceGrant pending(DeviceGrant grant, long intervalNanos, long delayNanos) {
     return new DeviceGrant(
         grant.prompt(),
@@ -302,21 +263,21 @@ public final class XboxAuthorization {
         clock);
   }
 
-  private Issued fetchAccount(XboxHttp.Exchange exchange, String accessToken)
+  private Issued fetchAccount(Exchange exchange, String accessToken)
       throws InterruptedException, MalformedURLException {
     // Used immediately, without caching or refreshing the Microsoft token.
     var userRequest =
         new XblUserAuthenticateRequest(application, new MsaToken(0, accessToken, null));
-    var user = exchange.send(USER_AUTH, userRequest).decode(userRequest);
+    var user = exchange.send("xbox-user", userRequest).decode(userRequest);
     var xstsRequest =
         new XblXstsAuthorizeRequest(null, user, null, XblConstants.XBL_XSTS_RELYING_PARTY);
-    var response = exchange.send(XSTS, xstsRequest);
+    var response = exchange.send("xsts", xstsRequest);
     var xsts = response.decode(xstsRequest);
     // The SDK's XSTS model omits the optional XUID used to verify the self profile.
     var claims = response.body().reqObject("DisplayClaims").reqArray("xui").getObject(0);
     var claimedXuid = claims.has("xid") ? Xuid.parse(claims.reqString("xid")) : null;
     var profileRequest = new XblUserProfileSettingsRequest(xsts, "me", "Gamertag");
-    var profile = exchange.send(PROFILE, profileRequest).decode(profileRequest);
+    var profile = exchange.send("profile", profileRequest).decode(profileRequest);
     var xuid = Xuid.parse(profile.getId());
     if (claimedXuid != null && !claimedXuid.equals(xuid)) throw failure("Xbox identity mismatch");
     var gamertag = profile.getSettings().get("Gamertag");
@@ -335,7 +296,111 @@ public final class XboxAuthorization {
     return uri;
   }
 
-  static Failure failure(String message) {
+  private record Response(HttpResponse raw, GsonObject body) {
+    int status() {
+      return raw.getStatusCode();
+    }
+
+    <T> T decode(JsonHttpResponseHandler<T> handler) {
+      var json = requireSuccess();
+      try {
+        return handler.handle(raw, json);
+      } catch (IOException error) {
+        throw failure("Invalid authentication response");
+      }
+    }
+
+    GsonObject requireSuccess() {
+      if (status() < 200 || status() >= 300)
+        throw failure("Authentication service rejected the request");
+      return body;
+    }
+  }
+
+  private final class Exchange {
+    // Isolate timeouts between logins and let the poll scheduler own retries.
+    private final HttpClient client =
+        clients.get().setRetryConfig(new RetryConfig(0, 0, ignored -> RetryAction.NO_RETRY));
+    private final long deadlineNanos;
+    private String lastStage;
+    private boolean successfulResponse;
+
+    private Exchange(long deadlineNanos) {
+      this.deadlineNanos = deadlineNanos;
+    }
+
+    void logInvalidResponse(String reason) {
+      if (successfulResponse)
+        LOGGER.warn("Authentication response rejected: stage={}, reason={}", lastStage, reason);
+    }
+
+    void ensureActive() throws InterruptedException {
+      if (Thread.interrupted())
+        throw new InterruptedException("Authentication operation interrupted");
+      if (clock.getAsLong() - deadlineNanos >= 0) {
+        throw failure("Authentication operation timed out");
+      }
+    }
+
+    Response send(String stage, HttpRequest request) throws InterruptedException {
+      lastStage = stage;
+      successfulResponse = false;
+      ensureActive();
+      long remaining = Math.min(requestTimeout.toNanos(), deadlineNanos - clock.getAsLong());
+      if (remaining <= 0) {
+        throw failure("Authentication operation timed out");
+      }
+
+      try {
+        int millis = Math.clamp(TimeUnit.NANOSECONDS.toMillis(remaining), 1, Integer.MAX_VALUE);
+        client.setConnectTimeout(millis).setReadTimeout(millis);
+        var response = client.execute(request);
+        ensureActive();
+        int status = response.getStatusCode();
+        JsonObject body = null;
+        try {
+          body = JsonParser.parseString(response.getContent().getAsString()).getAsJsonObject();
+        } catch (RuntimeException ignored) {
+          // Never log parser exceptions: they may embed response bodies or credentials.
+        }
+        AuthenticationDiagnostics.logResponse(stage, status, body);
+        if (status == 429 || status >= 500) {
+          long delay =
+              response
+                  .getFirstHeader("Retry-After")
+                  .map(XboxAuthorization::parseRetryAfterNanos)
+                  .orElse(0L);
+          throw Failure.unavailable(delay);
+        }
+        if (body == null) throw failure("Invalid authentication response");
+        successfulResponse = status >= 200 && status < 300;
+        return new Response(response, new GsonObject(body));
+      } catch (IOException error) {
+        if (error.getCause() instanceof InterruptedException interrupted) throw interrupted;
+        LOGGER.warn(
+            "Authentication HTTP failure: stage={}, outcome=transport_error, exception={}",
+            stage,
+            error.getClass().getName());
+        throw Failure.unavailable(0);
+      }
+    }
+  }
+
+  private static long parseRetryAfterNanos(String value) {
+    try {
+      return Math.max(0, Duration.ofSeconds(Long.parseLong(value)).toNanos());
+    } catch (RuntimeException _) {
+      try {
+        var now = Instant.now();
+        var retryAt = ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+        return Math.max(0, Duration.between(now, retryAt).toNanos());
+      } catch (RuntimeException _) {
+        return 0;
+      }
+    }
+  }
+
+  private static Failure failure(String message) {
     return new Failure(message, false);
   }
 }

@@ -1,10 +1,8 @@
 package io.github.aqni.floodauth.gametest;
 
 import static io.github.aqni.floodauth.gametest.LoginClient.click;
-import static io.github.aqni.floodauth.gametest.LoginClient.clickDialog;
 import static io.github.aqni.floodauth.gametest.LoginClient.connect;
-import static io.github.aqni.floodauth.gametest.LoginClient.verifyDialogActions;
-import static io.github.aqni.floodauth.gametest.LoginClient.verifyDialogText;
+import static io.github.aqni.floodauth.gametest.LoginClient.verifySignInDialog;
 import static io.github.aqni.floodauth.gametest.LoginClient.waitForRejection;
 import static io.github.aqni.floodauth.gametest.LoginObservations.FINAL;
 import static io.github.aqni.floodauth.gametest.LoginObservations.check;
@@ -24,10 +22,8 @@ record AuthorizationScenarios(
 
   GameProfile openDialog() {
     connect(context, null);
-    verifyDialogText(
-        context, "Enter the code online. You will join automatically after signing in.");
+    verifySignInDialog(context);
     oauth.verifyBlockListRequest();
-    verifyDialogActions(context);
     check(LoginObservations.profiles.size() == 1, "Expected first LoginFinished");
     GameProfile temporary = LoginObservations.profiles.getFirst();
     context.runOnClient(c ->
@@ -58,7 +54,7 @@ record AuthorizationScenarios(
       check(
           !first.compressed && !second.compressed,
           "C1 unexpectedly entered normal compression negotiation");
-      server.waitFor(context, s -> s.authConnections() == 3);
+      server.waitFor(context, s -> s.activeSessions() == 3);
       check(
           server.state().operations().isEmpty()
               && first.isAcceptingMessages()
@@ -170,7 +166,7 @@ record AuthorizationScenarios(
     connect(context, null);
     context.waitForScreen(DialogScreen.class);
     context.waitFor(c -> oauth.tokenRequests() > beforeUnavailable, 200);
-    clickDialog(context, "Cancel");
+    context.runOnClient(c -> check(click(c.gui.screen(), "Cancel"), "Missing cancellation button"));
     waitForRejection(context, "Authentication cancelled");
 
     oauth.tokenError("authorization_declined");
@@ -188,10 +184,11 @@ record AuthorizationScenarios(
     int linksBeforeOAuthCancel = links.requests.get();
     connect(context, null);
     context.waitForScreen(DialogScreen.class);
-    server.waitFor(context, LoginObservations.ServerState::checking);
+    server.waitFor(context, LoginObservations.ServerState::polling);
     context.runOnClient(
         c -> check(click(c.gui.screen(), "Cancel"), "Missing HTTP cancellation button"));
-    server.waitFor(context, LoginObservations.ServerState::checkingObsolete);
+    waitForRejection(context, "Authentication cancelled");
+    server.waitFor(context, state -> state.activeSessions() == 0);
     long afterDelayedReply = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1800);
     context.waitFor(c -> System.nanoTime() - afterDelayedReply >= 0, 200);
     check(
@@ -233,8 +230,7 @@ record AuthorizationScenarios(
     try (var delayed = new LoginProbe("DelayedIssued")) {
       delayed.awaitProfile(context);
       delayed.configure();
-      delayed.await(context, () -> delayed.cancelAction != null);
-      server.waitFor(context, LoginObservations.ServerState::checking);
+      server.waitFor(context, LoginObservations.ServerState::polling);
       server.deliverIssuedAfterExpiry();
       delayed.await(context, () -> delayed.transfer != null || delayed.rejection != null);
       check(
@@ -253,12 +249,11 @@ record AuthorizationScenarios(
   void verifyTransferAddress() {
     // Physical TCP connects to 25566. The handshake advertises another public entry port.
     int beforeAddressProbe = server.state().operations().size();
+    int beforeC1Links = links.requests.get();
     int beforeAddressPoll = oauth.tokenRequests();
     try (var address = LoginProbe.advertisedAddress("LOCALHOST", 41234)) {
       address.awaitProfile(context);
       address.configure();
-      address.await(context, () -> address.cancelAction != null);
-      int beforeC1Links = links.requests.get();
       address.await(context, () -> address.transfer != null);
       check(
           oauth.tokenRequests() == beforeAddressPoll + 1,

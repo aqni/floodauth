@@ -26,7 +26,6 @@ import org.geysermc.floodgate.api.FloodgateApi;
 
 /** Inspects the live dedicated-server listeners without retaining disconnected players. */
 final class ServerLoginProbe {
-  private WeakReference<Connection> lastChecking;
   private WeakReference<Connection> lastResolution;
   private boolean resolutionHandled;
 
@@ -131,10 +130,6 @@ final class ServerLoginProbe {
             .filter(Objects::nonNull)
             .toList();
     sessions.stream()
-        .filter(p -> p.phase().equals("CHECKING"))
-        .findFirst()
-        .ifPresent(p -> lastChecking = new WeakReference<>(p.connection()));
-    sessions.stream()
         .filter(p -> p.phase().equals("RESOLVING"))
         .findFirst()
         .ifPresent(p -> observeResolution(server, p.connection()));
@@ -146,13 +141,8 @@ final class ServerLoginProbe {
         sessions.size(),
         server.getPlayerList().getPlayers().stream()
             .collect(Collectors.toMap(p -> p.getUUID(), p -> p.getGameProfile().name())),
-        (int)
-            sessions.stream()
-                .filter(p -> !p.phase().equals("CHECKING") && !p.phase().equals("RESOLVING"))
-                .count(),
         sessions.stream().anyMatch(Pending::configuration),
-        sessions.stream().anyMatch(p -> p.phase().equals("CHECKING")),
-        obsolete(lastChecking),
+        sessions.stream().anyMatch(p -> p.phase().equals("POLLING")),
         sessions.stream().anyMatch(p -> p.phase().equals("RESOLVING")),
         obsolete(lastResolution),
         resolutionHandled,
@@ -224,7 +214,7 @@ final class ServerLoginProbe {
       return switch (name) {
         case "Starting" -> "STARTING";
         case "AwaitingPoll" -> "ACTIVE";
-        case "Checking" -> "CHECKING";
+        case "Polling" -> "POLLING";
         default -> name;
       };
     } catch (ReflectiveOperationException error) {
@@ -237,7 +227,7 @@ final class ServerLoginProbe {
       return activeState(AuthorizationTask.get(configuration));
     String phase = phase(owner);
     if (phase.equals("Authorizing")) return true;
-    if (!List.of("STARTING", "ACTIVE", "CHECKING", "RESOLVING").contains(phase)) return false;
+    if (!List.of("STARTING", "ACTIVE", "POLLING", "RESOLVING").contains(phase)) return false;
     try {
       var flow = owner instanceof ServerLoginPacketListenerImpl login ? LoginFlow.get(login) : null;
       if (owner instanceof ServerLoginPacketListenerImpl && flow == null) return false;
