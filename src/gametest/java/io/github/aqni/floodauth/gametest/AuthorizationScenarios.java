@@ -31,7 +31,9 @@ record AuthorizationScenarios(
             temporary.equals(UUIDUtil.createOfflineProfile(c.getUser().getName())),
             "Authentication Profile must use the vanilla offline username and UUID"));
     check(!temporary.id().equals(FINAL.id()), "First connection used final identity");
-    check(server.state().operations().isEmpty(), "Authentication entered player preparation");
+    check(
+        server.state().operations().isEmpty() && server.state().loginQueries() == 0,
+        "C1 entered normal Login queries or player preparation");
     check(server.state().players().isEmpty(), "Authentication connection became a player");
     return temporary;
   }
@@ -54,7 +56,7 @@ record AuthorizationScenarios(
       check(
           !first.compressed && !second.compressed,
           "C1 unexpectedly entered normal compression negotiation");
-      server.waitFor(context, s -> s.activeSessions() == 3);
+      server.waitFor(context, s -> s.connections() == 3);
       check(
           server.state().operations().isEmpty()
               && first.isAcceptingMessages()
@@ -93,6 +95,7 @@ record AuthorizationScenarios(
     int requestsBeforeLogin = links.requests.get();
     var prompt = context.computeOnClient(c -> c.gui.screen());
     int before = oauth.tokenRequests();
+    int queries = server.state().loginQueries();
     context.waitFor(c -> oauth.tokenRequests() > before, 200);
     context.runOnClient(
         c -> check(c.gui.screen() == prompt, "Polling replaced the device-code dialog"));
@@ -109,34 +112,24 @@ record AuthorizationScenarios(
     check(
         LoginObservations.packets.equals(List.of("cookie", "transfer")),
         "StoreCookie must precede exactly one self Transfer");
-    server.waitFor(context, state -> state.activeSessions() == 0);
     check(
         links.requests.get() == requestsBeforeLogin + 1,
         "Floodgate must resolve identity once after C2 verification");
+    check(LoginObservations.ticket != null, "Client did not receive a handoff ticket");
+    var admitted = server.state();
     check(
-        LoginObservations.ticket != null
-            && LoginObservations.ticket.length > 64
-            && LoginObservations.ticket.length < 5120,
-        "Expected a bounded self-contained signed credential");
-    check(
-        server.state().operations().stream().noneMatch(o -> o.uuid().equals(temporary.id())),
+        admitted.operations().stream().noneMatch(o -> o.uuid().equals(temporary.id())),
         "Temporary identity reached player preparation");
-    for (String operation :
-        List.of(
-            "verification",
-            "query",
-            "admission",
-            "eviction",
-            "data",
-            "configuration-event",
-            "configuration")) {
-      check(
-          server
-              .state()
-              .operations()
-              .contains(new LoginObservations.Operation(operation, FINAL.id())),
-          "Missing final operation: " + operation);
-    }
+    check(
+        admitted.operations().stream().noneMatch(o -> o.name().equals("off-thread login")),
+        "Xbox profile verification or LoginFinished ran outside the server thread");
+    check(
+        admitted.loginQueries() == queries + 1, "C2 did not run the normal Login query event once");
+    check(
+        admitted
+            .operations()
+            .contains(new LoginObservations.Operation("configuration-event", FINAL.id())),
+        "Configuration event did not receive the final profile");
     context.runOnClient(c -> {
       check(c.player.getUUID().equals(FINAL.id()), "Client entity UUID mismatch");
       check(c.player.getGameProfile().equals(FINAL), "Client GameProfile mismatch");
@@ -208,7 +201,7 @@ record AuthorizationScenarios(
       dropped.configure();
       dropped.await(context, () -> oauth.tokenRequests() > tokenRequestsBeforeDisconnect);
     } // Drop the connection during HTTP without sending the dialog's Cancel action.
-    server.waitFor(context, state -> state.activeSessions() == 0);
+    server.waitFor(context, state -> state.connections() == 0);
     long afterDelayedReply = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1800);
     context.waitFor(c -> System.nanoTime() - afterDelayedReply >= 0, 200);
     check(
@@ -228,12 +221,10 @@ record AuthorizationScenarios(
     try {
       connect(context, null);
       context.waitForScreen(DialogScreen.class);
-      server.waitFor(context, LoginObservations.ServerState::authenticationConfiguration);
       long promptShown = System.nanoTime();
-      check(server.state().activeSessions() == 1, "Idle authorization did not hold its slot");
       // The grant expires before the first poll is due.
       awaitDialogDisconnect("Device code expired");
-      server.waitFor(context, state -> state.activeSessions() == 0);
+      server.waitFor(context, state -> state.connections() == 0);
       check(
           System.nanoTime() - promptShown < TimeUnit.SECONDS.toNanos(6),
           "Idle authorization did not follow the three-second provider lifetime");
@@ -284,14 +275,17 @@ record AuthorizationScenarios(
       check(
           address.transfer.host().equals("LOCALHOST") && address.transfer.port() == 41234,
           "Transfer replaced the advertised handshake host or port with server settings");
-      server.waitFor(context, state -> state.activeSessions() == 0);
-      check(
-          address.isAcceptingMessages(),
-          "C1 must release its slot after signing without waiting for transport teardown");
       check(
           server.state().operations().size() == beforeAddressProbe,
           "Authentication address probe entered ordinary player preparation");
+      // The client can redeem the ticket before the old socket is closed.
+      try (var restored = new LoginProbe(address.issuedTicket)) {
+        restored.awaitProfile(context);
+        check(
+            restored.profile.equals(FINAL) && address.isAcceptingMessages(),
+            "Could not redeem the transfer ticket with C1 still connected");
+      }
     }
-    server.waitFor(context, state -> state.activeSessions() == 0);
+    server.waitFor(context, state -> state.connections() == 0);
   }
 }

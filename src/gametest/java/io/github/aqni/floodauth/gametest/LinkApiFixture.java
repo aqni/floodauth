@@ -37,20 +37,24 @@ public final class LinkApiFixture implements AutoCloseable {
           requests.incrementAndGet();
           byte[] response = body.getBytes(StandardCharsets.UTF_8);
           CountDownLatch gate = responseRelease;
-          if (gate != null) {
-            requestStarted.countDown();
-            try {
-              if (!gate.await(10, TimeUnit.SECONDS))
-                throw new java.io.IOException("Test response was not released");
-            } catch (InterruptedException interrupted) {
-              Thread.currentThread().interrupt();
-              throw new java.io.IOException(interrupted);
-            }
-          }
           exchange.getResponseHeaders().set("Content-Type", "application/json");
-          exchange.sendResponseHeaders(200, response.length);
+          exchange.sendResponseHeaders(200, gate == null ? response.length : 0);
           try (var output = exchange.getResponseBody()) {
+            if (gate != null) {
+              // Keep the HTTP reader alive while the independent Minecraft login deadline elapses.
+              requestStarted.countDown();
+              long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+              while (!gate.await(500, TimeUnit.MILLISECONDS)) {
+                if (System.nanoTime() >= deadline)
+                  throw new java.io.IOException("Link fixture was not released");
+                output.write(' ');
+                output.flush();
+              }
+            }
             output.write(response);
+          } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new java.io.IOException(interrupted);
           } finally {
             exchange.close();
           }

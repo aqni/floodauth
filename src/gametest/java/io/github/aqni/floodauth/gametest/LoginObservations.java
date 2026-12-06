@@ -29,13 +29,10 @@ public final class LoginObservations {
 
   public record ServerState(
       List<Operation> operations,
-      int activeSessions,
+      int loginQueries,
+      long connections,
       Map<UUID, String> players,
-      boolean authenticationConfiguration,
-      boolean resolving,
-      boolean queryObsolete,
-      boolean resolutionHandled,
-      String resolutionDisconnectReason,
+      boolean lookupReturned,
       boolean dedicated,
       boolean online,
       boolean transfers,

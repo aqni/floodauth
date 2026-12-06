@@ -172,20 +172,12 @@ final class TestServer implements AutoCloseable {
         .getAsJsonObject();
   }
 
-  void expireAuthentication() {
-    request("/expire-authentication", "");
+  void watchLookup() {
+    request("/watch-lookup", "");
   }
 
   void delayResultDelivery(int grantLifetimeSeconds) {
     request("/delay-result-delivery", Integer.toString(grantLifetimeSeconds));
-  }
-
-  void expireNativeLogin() {
-    request("/expire-native-login", "");
-  }
-
-  int nativeLoginTimeouts() {
-    return Integer.parseInt(request("/native-login-timeouts", ""));
   }
 
   LoginObservations.ServerState waitFor(

@@ -277,6 +277,10 @@ final class LoginProbe implements ClientLoginPacketListener, AutoCloseable {
     connection.setupOutboundProtocol(ConfigurationProtocols.SERVERBOUND);
   }
 
+  void replyToMethodCookie() {
+    connection.send(new ServerboundCookieResponsePacket(LoginObservations.METHOD, null));
+  }
+
   void helloAgain() {
     connection.send(new ServerboundHelloPacket("UnexpectedProbe", UUID.randomUUID()));
   }

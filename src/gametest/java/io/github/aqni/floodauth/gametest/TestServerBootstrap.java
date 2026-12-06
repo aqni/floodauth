@@ -1,7 +1,6 @@
 package io.github.aqni.floodauth.gametest;
 
 import static io.github.aqni.floodauth.gametest.LoginObservations.check;
-import static io.github.aqni.floodauth.gametest.ServerLoginProbe.field;
 
 import com.google.gson.Gson;
 import com.sun.net.httpserver.HttpExchange;
@@ -42,12 +41,8 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
               new com.mojang.authlib.properties.PropertyMap.Serializer())
           .create();
   private static final List<LoginObservations.Operation> OPERATIONS = new CopyOnWriteArrayList<>();
-  private static int nativeLoginTimeouts;
 
-  public static void observeNativeLoginTimeout() {
-    nativeLoginTimeouts++;
-  }
-
+  private int loginQueries;
   private final ServerLoginProbe login = new ServerLoginProbe();
 
   public static void recordOperation(String name, UUID uuid) {
@@ -60,14 +55,7 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
     String portFile = System.getProperty("floodauth.test.controlFile");
     if (portFile == null) return;
     net.fabricmc.fabric.api.networking.v1.ServerLoginConnectionEvents.QUERY_START.register(
-        (listener, server, sender, synchronizer) -> {
-          try {
-            var profile = (com.mojang.authlib.GameProfile) field(listener, "authenticatedProfile");
-            recordOperation("query", profile.id());
-          } catch (ReflectiveOperationException error) {
-            throw new AssertionError(error);
-          }
-        });
+        (listener, server, sender, synchronizer) -> loginQueries++);
     net.fabricmc.fabric.api.networking.v1.ServerConfigurationConnectionEvents.CONFIGURE.register(
         (listener, server) -> recordOperation("configuration-event", listener.getOwner().id()));
     ServerLifecycleEvents.SERVER_STARTED.register(server -> {
@@ -106,6 +94,12 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
     });
   }
 
+  private static Object field(Object owner, String name) throws ReflectiveOperationException {
+    var field = owner.getClass().getDeclaredField(name);
+    field.setAccessible(true);
+    return field.get(owner);
+  }
+
   private void handle(MinecraftServer server, LoginTicket tickets, HttpExchange exchange)
       throws java.io.IOException {
     try {
@@ -114,7 +108,7 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
           switch (exchange.getRequestURI().getPath()) {
             case "/state" ->
                 server
-                    .submit(() -> JSON.toJson(login.snapshot(server, OPERATIONS)))
+                    .submit(() -> JSON.toJson(login.snapshot(server, OPERATIONS, loginQueries)))
                     .get(5, TimeUnit.SECONDS);
             case "/profile" ->
                 JSON.toJson(
@@ -149,8 +143,6 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
                         Integer.toString(
                             org.geysermc.floodgate.api.FloodgateApi.getInstance().getPlayerCount()))
                     .get(5, TimeUnit.SECONDS);
-            case "/native-login-timeouts" ->
-                server.submit(() -> Integer.toString(nativeLoginTimeouts)).get(5, TimeUnit.SECONDS);
             case "/delay-result-delivery" -> {
               server
                   .submit(() -> {
@@ -164,14 +156,8 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
                   .get(10, TimeUnit.SECONDS);
               yield "";
             }
-            case "/expire-native-login" -> {
-              server
-                  .submit(() -> ServerLoginProbe.expireNativeLogin(server))
-                  .get(5, TimeUnit.SECONDS);
-              yield "";
-            }
-            case "/expire-authentication" -> {
-              server.submit(login::expireAuthentication).get(5, TimeUnit.SECONDS);
+            case "/watch-lookup" -> {
+              server.submit(() -> login.watchLookup(server)).get(5, TimeUnit.SECONDS);
               yield "";
             }
             case "/ticket" -> {

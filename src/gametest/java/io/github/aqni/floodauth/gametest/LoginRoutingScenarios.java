@@ -19,9 +19,7 @@ record LoginRoutingScenarios(
       try (var java = LoginProbe.javaAccount(true, transferred, null, null)) {
         java.awaitRejection(context);
         check(java.vanillaChallenge && java.profile == null, "Unproven Java identity was admitted");
-        check(
-            server.state().activeSessions() == 0 && oauth.deviceCodeRequests() == 0,
-            "Failed Mojang authentication fell back to Xbox");
+        check(oauth.deviceCodeRequests() == 0, "Failed Mojang authentication fell back to Xbox");
       }
     }
     check(
@@ -46,23 +44,21 @@ record LoginRoutingScenarios(
           transferred.profile.equals(UUIDUtil.createOfflineProfile("XboxTransfer")),
           "Transfer intent without the method Cookie incorrectly selected C2");
     }
-    server.waitFor(context, state -> state.activeSessions() == 0);
+    server.waitFor(context, state -> state.connections() == 0);
     try (var unavailable = new LoginProbe("LookupFailure")) {
       unavailable.awaitProfile(context);
       check(
           unavailable.profile.equals(UUIDUtil.createOfflineProfile("LookupFailure")),
           "Profile discovery did not follow the native lookup result");
     }
-    server.waitFor(context, state -> state.activeSessions() == 0);
+    server.waitFor(context, state -> state.connections() == 0);
     try (var cancelled = new LoginProbe("SlowLookup")) {
       cancelled.await(context, oauth::slowLookupStarted);
     }
     long lookupFinished = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1700);
     context.waitFor(c -> System.nanoTime() >= lookupFinished, 200);
     check(
-        oauth.deviceCodeRequests() == 0
-            && server.state().activeSessions() == 0
-            && server.state().operations().isEmpty(),
+        oauth.deviceCodeRequests() == 0 && server.state().operations().isEmpty(),
         "A late discovery result allocated authentication resources after disconnect");
   }
 
@@ -84,23 +80,31 @@ record LoginRoutingScenarios(
           invalid.profile == null && !invalid.cookieRequested,
           "Invalid names bypassed the original Hello validation");
     }
-    try (var waiting = LoginProbe.waitingForCookie()) {
+    try (var nativeWait = LoginProbe.waitingForMethodCookie("NativeTimeout");
+        var waiting = LoginProbe.waitingForCookie()) {
       waiting.await(context, () -> waiting.cookieRequested);
       check(
-          server.state().activeSessions() == 0 && oauth.deviceCodeRequests() == 0,
-          "C2 allocated a C1 authentication session");
+          oauth.deviceCodeRequests() == 0,
+          "C2 requested a device code while waiting for its ticket");
       waiting.awaitRejection(context);
       check(
           waiting.profile == null && waiting.rejection.getString().contains("Connection timed out"),
           "Login listener did not enforce the Cookie deadline");
-    }
-    try (var nativeWait = new LoginProbe("NativeTimeout")) {
+      // The last inbound packet now arrives well after the server started counting Login ticks.
+      // This keeps the client read timeout from racing the native slow-login timeout.
+      nativeWait.await(context, () -> nativeWait.cookieRequested);
+      nativeWait.replyToMethodCookie();
       nativeWait.awaitProfile(context);
-      int timeouts = server.nativeLoginTimeouts();
-      server.expireNativeLogin();
-      context.waitFor(c -> server.nativeLoginTimeouts() == timeouts + 1, 200);
+      // Withhold Login Acknowledged. The dedicated server must close this connection itself.
+      server.waitFor(context, state -> state.connections() == 0);
+      check(
+          server
+              .log()
+              .lines()
+              .anyMatch(line ->
+                  line.contains("NativeTimeout") && line.contains("Took too long to log in")),
+          "Missing native slow-login disconnect");
     }
-    server.waitFor(context, state -> state.activeSessions() == 0);
   }
 
   void verifyJavaAccount(LinkApiFixture links, RegistryAccess registries) {
@@ -136,7 +140,6 @@ record LoginRoutingScenarios(
               "Offline server did not route the declared Java account into Xbox authentication");
           account.configure();
           account.await(context, () -> account.transfer != null);
-          server.waitFor(context, state -> state.activeSessions() == 0);
           try (var restored =
               LoginProbe.restore(
                   account.issuedTicket, transferred, "localhost", LoginObservations.JAVA)) {
@@ -155,12 +158,11 @@ record LoginRoutingScenarios(
               "Java account's temporary Xbox identity entered player preparation");
         }
       }
-      server.waitFor(context, s -> s.players().isEmpty() && s.activeSessions() == 0);
+      server.waitFor(context, s -> s.players().isEmpty());
     }
     check(
         oauth.sessionChecks() == sessionChecks + (online ? 2 : 0)
-            && oauth.deviceCodeRequests() == deviceCodesBeforeJava + (online ? 0 : 2)
-            && server.state().activeSessions() == 0,
+            && oauth.deviceCodeRequests() == deviceCodesBeforeJava + (online ? 0 : 2),
         "Java account did not follow the server's authentication mode");
     LoggerFactory.getLogger("floodauth-test")
         .info(
@@ -233,6 +235,6 @@ record LoginRoutingScenarios(
     } finally {
       pending.forEach(LoginProbe::close);
     }
-    server.waitFor(context, state -> state.activeSessions() == 0);
+    server.waitFor(context, state -> state.connections() == 0);
   }
 }

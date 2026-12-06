@@ -3,12 +3,9 @@
   "package": "io.github.aqni.floodauth.gametest.mixin",
   "compatibilityLevel": "JAVA_25",
   "mixins": [
-    "PlayerListMixin",
-    "ConfigurationMixin",
     "FloodgateHttpMixin",
     "OAuthEndpointsMixin",
     "SessionEndpointMixin",
-    "NativeLoginTimeoutMixin",
     "LoginHandoffMixin",
     "LoginAuthenticatorMixin",
     "LoginDisconnectWriteMixin"
