@@ -22,24 +22,33 @@ import org.geysermc.floodgate.util.BedrockData;
 
 /** Cached Xbox identities and properties for one Minecraft server. */
 public final class FloodgateProfiles {
-  /** MinecraftServer Mixin bridge for initializing and retrieving its instance field. */
   public interface Owner {
-    FloodgateProfiles floodauth$profiles();
+    Slot floodauth$profileSlot();
+  }
 
-    static FloodgateProfiles create(MinecraftServer server) {
-      return new FloodgateProfiles(server, Ticker.systemTicker());
+  /** Each MinecraftServer owns one slot for its lifetime. */
+  public static final class Slot {
+    private FloodgateProfiles profiles;
+
+    private synchronized FloodgateProfiles get(MinecraftServer server, Ticker ticker) {
+      if (profiles == null) profiles = new FloodgateProfiles(server, ticker);
+      return profiles;
     }
   }
 
   public static FloodgateProfiles of(MinecraftServer server) {
-    return ((Owner) server).floodauth$profiles();
+    return of(server, Ticker.systemTicker());
+  }
+
+  static FloodgateProfiles of(MinecraftServer server, Ticker ticker) {
+    return ((Owner) server).floodauth$profileSlot().get(server, ticker);
   }
 
   private record NameAndXuid(String name, Xuid xuid) {}
 
   private final LoadingCache<NameAndXuid, ProfileResolution> profiles;
 
-  FloodgateProfiles(MinecraftServer server, Ticker ticker) {
+  private FloodgateProfiles(MinecraftServer server, Ticker ticker) {
     profiles =
         CacheBuilder.newBuilder()
             .expireAfterAccess(Duration.ofMinutes(10))

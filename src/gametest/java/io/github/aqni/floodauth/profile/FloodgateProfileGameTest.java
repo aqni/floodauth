@@ -24,7 +24,8 @@ public final class FloodgateProfileGameTest {
           new GameProfile(LinkApiFixture.LINKED.id(), LinkApiFixture.LINKED.name()));
 
   @GameTest
-  public void refreshesLinkedIdentityAfterTenMinutesIdle(GameTestHelper context) {
+  public void serversCacheBindingsIndependentlyUntilIdleExpiry(GameTestHelper context)
+      throws IOException {
     class Clock extends Ticker {
       long nanos;
 
@@ -34,41 +35,12 @@ public final class FloodgateProfileGameTest {
       }
     }
     var clock = new Clock();
-    var profiles = new FloodgateProfiles(context.getLevel().getServer(), clock);
     var xuid = new Xuid(54);
     long tenMinutes = Duration.ofMinutes(10).toNanos();
-    LinkApiFixture.withLocalApis(links -> {
-      links.link(xuid.value(), ORIGINAL.profile());
-      Supplier<ProfileResolution> lookup = () -> profiles.get("ExpiryProbe", xuid);
-      context.assertValueEqual(lookup.get(), ORIGINAL, "initial linked identity");
-      context.assertValueEqual(links.requests.get(), 1, "initial link requests");
-
-      links.link(xuid.value(), UPDATED.profile());
-      for (int hit = 0; hit < 2; hit++) {
-        // The second hit is past ten minutes since insertion but within ten minutes of the first
-        // hit.
-        clock.nanos += tenMinutes - 1;
-        context.assertValueEqual(lookup.get(), ORIGINAL, "cached linked identity");
-        context.assertValueEqual(links.requests.get(), 1, "link requests before idle expiry");
-      }
-
-      clock.nanos += tenMinutes;
-      context.assertValueEqual(lookup.get(), UPDATED, "linked identity at idle expiry");
-      context.assertValueEqual(links.requests.get(), 2, "link requests at idle expiry");
-      context.assertValueEqual(lookup.get(), UPDATED, "cached refreshed identity");
-      context.assertValueEqual(links.requests.get(), 2, "link requests after idle expiry");
-    });
-    context.succeed();
-  }
-
-  @GameTest
-  public void serversCacheLinkedIdentitiesIndependently(GameTestHelper context) throws IOException {
-    var first = context.getLevel().getServer();
+    var other = context.getLevel().getServer();
     var directory = Files.createTempDirectory("floodauth-profile-test-");
-    // Vanilla GameTest servers share their Services. Constructing a second one exercises that
-    // boundary without starting another game loop or opening a listening socket.
     try (var storage = LevelStorageSource.createDefault(directory).createAccess("world");
-        var second =
+        var server =
             GameTestServer.create(
                 Thread.currentThread(),
                 storage,
@@ -76,23 +48,31 @@ public final class FloodgateProfileGameTest {
                 Optional.empty(),
                 false,
                 1)) {
-      var xuid = new Xuid(55);
+      FloodgateProfiles.of(server, clock);
       LinkApiFixture.withLocalApis(links -> {
+        Supplier<ProfileResolution> lookup =
+            () -> FloodgateProfiles.of(server).get("CacheProbe", xuid);
         links.link(xuid.value(), ORIGINAL.profile());
-        context.assertValueEqual(
-            FloodgateProfiles.of(first).get("IsolationProbe", xuid),
-            ORIGINAL,
-            "first server's initial identity");
+        context.assertValueEqual(lookup.get(), ORIGINAL, "initial linked identity");
+        context.assertValueEqual(links.requests.get(), 1, "initial link requests");
+
         links.link(xuid.value(), UPDATED.profile());
+        // Both servers share vanilla Services and query the same binding.
         context.assertValueEqual(
-            FloodgateProfiles.of(second).get("IsolationProbe", xuid),
+            FloodgateProfiles.of(other).get("CacheProbe", xuid),
             UPDATED,
-            "second server's initial identity");
-        context.assertValueEqual(
-            FloodgateProfiles.of(first).get("IsolationProbe", xuid),
-            ORIGINAL,
-            "first server's cached identity");
+            "other server's initial identity");
         context.assertValueEqual(links.requests.get(), 2, "one link lookup per server");
+        for (int hit = 0; hit < 2; hit++) {
+          clock.nanos += tenMinutes - 1;
+          context.assertValueEqual(lookup.get(), ORIGINAL, "cached identity before idle expiry");
+          context.assertValueEqual(links.requests.get(), 2, "link requests before idle expiry");
+        }
+
+        clock.nanos += tenMinutes;
+        context.assertValueEqual(lookup.get(), UPDATED, "linked identity at idle expiry");
+        context.assertValueEqual(lookup.get(), UPDATED, "cached refreshed identity");
+        context.assertValueEqual(links.requests.get(), 3, "one new link request at idle expiry");
       });
     } finally {
       FileUtils.deleteDirectory(directory.toFile());
