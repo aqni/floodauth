@@ -23,13 +23,16 @@ import org.geysermc.floodgate.util.BedrockData;
 public final class FloodgateProfiles {
   private record NameAndXuid(String name, Xuid xuid) {}
 
-  private static final Duration EXPIRE_AFTER_ACCESS = Duration.ofMinutes(10);
   private final LoadingCache<NameAndXuid, ProfileResolution> profiles;
+
+  public FloodgateProfiles(ProfileResolver resolver) {
+    this(resolver, Ticker.systemTicker());
+  }
 
   public FloodgateProfiles(ProfileResolver resolver, Ticker ticker) {
     profiles =
         CacheBuilder.newBuilder()
-            .expireAfterAccess(EXPIRE_AFTER_ACCESS)
+            .expireAfterAccess(Duration.ofMinutes(10))
             .maximumSize(256)
             .ticker(ticker)
             .build(CacheLoader.from(key -> resolve(key.name(), key.xuid(), resolver)));
@@ -37,20 +40,15 @@ public final class FloodgateProfiles {
 
   public ProfileResolution get(String name, Xuid xuid) {
     var key = new NameAndXuid(name, xuid);
-    boolean cached = profiles.getIfPresent(key) != null;
     var result = profiles.getUnchecked(key);
-    LOGGER.debug(
-        "Xbox profile resolution: xuid={}, cacheHit={}, expireAfterAccessSeconds={}, rejected={}",
-        xuid,
-        cached,
-        EXPIRE_AFTER_ACCESS.toSeconds(),
-        result instanceof ProfileResolution.Rejected);
     // A player may link their account and retry immediately after rejection.
     if (result instanceof ProfileResolution.Rejected) profiles.asMap().remove(key, result);
     return result;
   }
 
+  /** Load the current Floodgate identity and properties without consulting the XUID cache. */
   public static ProfileResolution resolve(String gamertag, Xuid xuid, ProfileResolver resolver) {
+    LOGGER.debug("Resolving Xbox profile: xuid={}", xuid);
     var api = FloodgateApi.getInstance();
     var config = ((FloodgateAccess) api).config();
 

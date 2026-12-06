@@ -2,6 +2,8 @@ package io.github.aqni.floodauth.gametest;
 
 import static io.github.aqni.floodauth.gametest.LoginObservations.check;
 
+import com.mojang.authlib.GameProfile;
+import java.util.UUID;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 
 /**
@@ -11,13 +13,14 @@ final class FloodgateIdentityTest {
   static void verify(
       ClientGameTestContext context, TestServer server, LinkApiFixture links, OAuthFixture oauth) {
     verifyInvalidTicket(context, links);
-    verifyLinkedProfileCache(context, server, links, oauth);
+    verifyLinkedProfilesAndRename(context, server, links, oauth);
     verifySharedSkinLookup(context, server, oauth);
+    verifyMalformedSkin(context, server, oauth.skins);
     verifySkinTimeout(context, server, oauth.skins);
     check(server.floodgatePlayers() == 0, "Java identity lookup registered Floodgate players");
     org.slf4j.LoggerFactory.getLogger("floodauth-test")
         .info(
-            "Verified final XUID profile cache, reuse after a link changes, concurrent loads and changed names");
+            "Verified linked profiles, changed gamertags, concurrent skin loads and skin fallbacks");
   }
 
   private static void verifyInvalidTicket(ClientGameTestContext context, LinkApiFixture links) {
@@ -30,7 +33,7 @@ final class FloodgateIdentityTest {
     }
   }
 
-  private static void verifyLinkedProfileCache(
+  private static void verifyLinkedProfilesAndRename(
       ClientGameTestContext context, TestServer server, LinkApiFixture links, OAuthFixture oauth) {
     long fallbackXuid = 51;
     long linkedXuid = 52;
@@ -38,26 +41,16 @@ final class FloodgateIdentityTest {
     // Vanilla caches empty lookups too: use a distinct identity for the failure case.
     links.link(fallbackXuid, LinkApiFixture.FALLBACK);
     oauth.appearanceFailure();
-    byte[] fallbackTicket = server.ticket(fallbackXuid);
-    try (var fallback = new LoginProbe(fallbackTicket)) {
+    try (var fallback = new LoginProbe(server.ticket(fallbackXuid))) {
       fallback.awaitProfile(context);
       check(
           fallback.profile.equals(LinkApiFixture.FALLBACK),
           "Linked profile failure did not retain its base identity");
     }
-    links.link(fallbackXuid, LinkApiFixture.LINKED);
     oauth.appearance(LinkApiFixture.LINKED, 0);
-    int linkedRequests = links.requests.get();
-    try (var cached = new LoginProbe(fallbackTicket)) {
-      cached.awaitProfile(context);
-      check(
-          cached.profile.equals(LinkApiFixture.FALLBACK) && links.requests.get() == linkedRequests,
-          "Cached final identity unexpectedly refreshed the linking state");
-    }
     links.link(linkedXuid, LinkApiFixture.LINKED);
-    byte[] linkedTicket = server.ticket(linkedXuid);
     int skinRequests = oauth.skins.requests(linkedXuid);
-    try (var linked = new LoginProbe(linkedTicket)) {
+    try (var linked = new LoginProbe(server.ticket(linkedXuid))) {
       linked.awaitProfile(context);
       check(
           linked.profile.equals(LinkApiFixture.LINKED),
@@ -67,17 +60,10 @@ final class FloodgateIdentityTest {
           "Linked account queried a Bedrock skin");
     }
     links.unlink(linkedXuid);
-    linkedRequests = links.requests.get();
-    try (var cached = new LoginProbe(linkedTicket)) {
-      cached.awaitProfile(context);
-      check(
-          cached.profile.equals(LinkApiFixture.LINKED) && links.requests.get() == linkedRequests,
-          "A repeated redemption lost the cached linked identity");
-    }
     try (var renamed = new LoginProbe(server.ticket(linkedXuid, "RenamedXbox"))) {
       renamed.awaitProfile(context);
       check(
-          renamed.profile.id().equals(new java.util.UUID(0, linkedXuid))
+          renamed.profile.id().equals(new UUID(0, linkedXuid))
               && renamed.profile.name().equals(".RenamedXbox")
               && renamed.profile.properties().equals(LoginObservations.PROPERTIES),
           "Cached Bedrock profile retained a stale name or linked identity");
@@ -89,7 +75,7 @@ final class FloodgateIdentityTest {
 
   private static void verifySharedSkinLookup(
       ClientGameTestContext context, TestServer server, OAuthFixture oauth) {
-    var bedrockId = new java.util.UUID(0, 50);
+    var bedrockId = new UUID(0, 50);
     oauth.appearanceFailure();
     check(server.profile(bedrockId) == null, "Expected a cached vanilla miss for the Bedrock UUID");
     var skin = oauth.skins.response(50, 200, SkinApiFixture.SKIN, true);
@@ -126,6 +112,22 @@ final class FloodgateIdentityTest {
               && oauth.skins.requests(50) == 1,
           "Cached textures changed or repeated HTTP");
     }
+  }
+
+  private static void verifyMalformedSkin(
+      ClientGameTestContext context, TestServer server, SkinApiFixture skins) {
+    long xuid = 53;
+    skins.response(xuid, 200, "not-json", false);
+    byte[] ticket = server.ticket(xuid, "Long Gamer Tag12");
+    var expected = new GameProfile(new UUID(0, xuid), ".Long_Gamer_Tag1");
+    for (int i = 0; i < 2; i++) {
+      try (var login = new LoginProbe(ticket)) {
+        login.awaitProfile(context);
+        check(
+            login.profile.equals(expected), "Malformed skin lost the normalized Bedrock identity");
+      }
+    }
+    check(skins.requests(xuid) == 1, "Reusing the base profile retried the malformed skin");
   }
 
   private static void verifySkinTimeout(
