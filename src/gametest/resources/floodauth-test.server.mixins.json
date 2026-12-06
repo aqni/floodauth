@@ -10,7 +10,8 @@
     "SessionEndpointMixin",
     "NativeLoginTimeoutMixin",
     "LoginHandoffMixin",
-    "LoginAuthenticatorMixin"
+    "LoginAuthenticatorMixin",
+    "LoginDisconnectWriteMixin"
   ],
   "injectors": {
     "defaultRequire": 1

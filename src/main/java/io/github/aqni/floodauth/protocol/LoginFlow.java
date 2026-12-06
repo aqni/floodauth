@@ -17,10 +17,12 @@ import net.fabricmc.fabric.api.networking.v1.context.PacketContext;
 import net.fabricmc.fabric.api.networking.v1.context.PacketContextProvider;
 import net.minecraft.core.UUIDUtil;
 import net.minecraft.network.Connection;
+import net.minecraft.network.PacketSendListener;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.common.ClientboundStoreCookiePacket;
 import net.minecraft.network.protocol.cookie.ClientboundCookieRequestPacket;
 import net.minecraft.network.protocol.cookie.ServerboundCookieResponsePacket;
+import net.minecraft.network.protocol.login.ClientboundLoginDisconnectPacket;
 import net.minecraft.network.protocol.login.ServerboundHelloPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
@@ -45,6 +47,7 @@ public final class LoginFlow {
   private final Connection connection;
   private final ServerLoginPacketListenerImpl listener;
   private final LoginTicket tickets;
+  private boolean disconnecting;
   private long deadline;
   private CompletableFuture<Method> selection;
   private CookieRequest cookie;
@@ -233,14 +236,14 @@ public final class LoginFlow {
     });
   }
 
-  /** Server-thread close ordering shared by policy rejection and operational failure. */
   private void disconnect(String reason) {
-    // Stop native packet acceptance before releasing the live flow.
-    try {
-      listener.disconnect(Component.literal("FloodAuth: " + reason));
-    } finally {
-      close();
-    }
+    disconnecting = true;
+    connection.setReadOnly();
+    var message = Component.literal("FloodAuth: " + reason);
+    // Keep the socket open until the Login disconnect packet has been written.
+    connection.send(
+        new ClientboundLoginDisconnectPacket(message),
+        PacketSendListener.thenRun(() -> connection.disconnect(message)));
   }
 
   private void close() {
@@ -257,7 +260,8 @@ public final class LoginFlow {
   }
 
   private boolean current() {
-    return get(listener) == this
+    return !disconnecting
+        && get(listener) == this
         && listener.isAcceptingMessages()
         && connection.getPacketListener() == listener;
   }
