@@ -8,6 +8,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /** Local linking responses for synthetic XUIDs; transport is redirected by the test Mixin. */
 public final class LinkApiFixture implements AutoCloseable {
@@ -73,6 +74,25 @@ public final class LinkApiFixture implements AutoCloseable {
           }
         });
     server.start();
+  }
+
+  public static void withLocalApis(Consumer<LinkApiFixture> test) {
+    try (var links = new LinkApiFixture();
+        var skins = new SkinApiFixture()) {
+      var previousLinkUrl = System.setProperty("floodauth.test.linkUrl", links.url());
+      var previousSkinUrl = System.setProperty("floodauth.test.skinUrl", skins.url());
+      try {
+        test.accept(links);
+      } finally {
+        restoreProperty("floodauth.test.skinUrl", previousSkinUrl);
+        restoreProperty("floodauth.test.linkUrl", previousLinkUrl);
+      }
+    }
+  }
+
+  private static void restoreProperty(String name, String previous) {
+    if (previous == null) System.clearProperty(name);
+    else System.setProperty(name, previous);
   }
 
   public String url() {

@@ -22,8 +22,13 @@ import org.geysermc.floodgate.util.BedrockData;
 
 /** Cached Xbox identities and properties for one Minecraft server. */
 public final class FloodgateProfiles {
+  /** MinecraftServer Mixin bridge for initializing and retrieving its instance field. */
   public interface Owner {
     FloodgateProfiles floodauth$profiles();
+
+    static FloodgateProfiles create(MinecraftServer server) {
+      return new FloodgateProfiles(server, Ticker.systemTicker());
+    }
   }
 
   public static FloodgateProfiles of(MinecraftServer server) {
@@ -34,11 +39,7 @@ public final class FloodgateProfiles {
 
   private final LoadingCache<NameAndXuid, ProfileResolution> profiles;
 
-  public FloodgateProfiles(MinecraftServer server) {
-    this(server, Ticker.systemTicker());
-  }
-
-  public FloodgateProfiles(MinecraftServer server, Ticker ticker) {
+  FloodgateProfiles(MinecraftServer server, Ticker ticker) {
     profiles =
         CacheBuilder.newBuilder()
             .expireAfterAccess(Duration.ofMinutes(10))
@@ -58,7 +59,7 @@ public final class FloodgateProfiles {
   }
 
   /** Load the current Floodgate identity and properties without consulting the XUID cache. */
-  public static ProfileResolution resolve(String gamertag, Xuid xuid, ProfileResolver resolver) {
+  private static ProfileResolution resolve(String gamertag, Xuid xuid, ProfileResolver resolver) {
     LOGGER.debug("Resolving Xbox profile: xuid={}", xuid);
     var api = FloodgateApi.getInstance();
     var config = ((FloodgateAccess) api).config();

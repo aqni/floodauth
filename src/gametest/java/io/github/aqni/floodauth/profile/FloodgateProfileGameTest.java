@@ -1,15 +1,13 @@
-package io.github.aqni.floodauth.gametest;
+package io.github.aqni.floodauth.profile;
 
 import com.google.common.base.Ticker;
 import com.mojang.authlib.GameProfile;
 import io.github.aqni.floodauth.auth.Xuid;
-import io.github.aqni.floodauth.profile.FloodgateProfiles;
-import io.github.aqni.floodauth.profile.ProfileResolution;
+import io.github.aqni.floodauth.gametest.LinkApiFixture;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.time.Duration;
 import java.util.Optional;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 import net.fabricmc.fabric.api.gametest.v1.GameTest;
 import net.minecraft.gametest.framework.GameTestHelper;
@@ -39,7 +37,7 @@ public final class FloodgateProfileGameTest {
     var profiles = new FloodgateProfiles(context.getLevel().getServer(), clock);
     var xuid = new Xuid(54);
     long tenMinutes = Duration.ofMinutes(10).toNanos();
-    withFixtures(links -> {
+    LinkApiFixture.withLocalApis(links -> {
       links.link(xuid.value(), ORIGINAL.profile());
       Supplier<ProfileResolution> lookup = () -> profiles.get("ExpiryProbe", xuid);
       context.assertValueEqual(lookup.get(), ORIGINAL, "initial linked identity");
@@ -79,7 +77,7 @@ public final class FloodgateProfileGameTest {
                 false,
                 1)) {
       var xuid = new Xuid(55);
-      withFixtures(links -> {
+      LinkApiFixture.withLocalApis(links -> {
         links.link(xuid.value(), ORIGINAL.profile());
         context.assertValueEqual(
             FloodgateProfiles.of(first).get("IsolationProbe", xuid),
@@ -100,24 +98,5 @@ public final class FloodgateProfileGameTest {
       FileUtils.deleteDirectory(directory.toFile());
     }
     context.succeed();
-  }
-
-  private static void withFixtures(Consumer<LinkApiFixture> test) {
-    try (var links = new LinkApiFixture();
-        var skins = new SkinApiFixture()) {
-      var previousLinkUrl = System.setProperty("floodauth.test.linkUrl", links.url());
-      var previousSkinUrl = System.setProperty("floodauth.test.skinUrl", skins.url());
-      try {
-        test.accept(links);
-      } finally {
-        restoreProperty("floodauth.test.skinUrl", previousSkinUrl);
-        restoreProperty("floodauth.test.linkUrl", previousLinkUrl);
-      }
-    }
-  }
-
-  private static void restoreProperty(String name, String previous) {
-    if (previous == null) System.clearProperty(name);
-    else System.setProperty(name, previous);
   }
 }

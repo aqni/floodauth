@@ -9,7 +9,7 @@ import org.spongepowered.asm.mixin.Unique;
 abstract class MinecraftServerMixin implements FloodgateProfiles.Owner {
   @Unique
   private final FloodgateProfiles floodauth$profiles =
-      new FloodgateProfiles((MinecraftServer) (Object) this);
+      FloodgateProfiles.Owner.create((MinecraftServer) (Object) this);
 
   @Override
   public FloodgateProfiles floodauth$profiles() {
