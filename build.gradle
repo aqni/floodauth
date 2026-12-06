@@ -62,32 +62,75 @@ test {
 	useJUnitPlatform()
 }
 
-fabricApi {
-	configureTests {
-		createSourceSet = true
-		modId = "floodauth-test"
-		enableGameTests = false
-		enableClientGameTests = true
-		eula = true
-	}
+fabricApi.configureTests {
+	createSourceSet = true
+	modId(file('src/gametest/resources/fabric.mod.json'))
+	eula = true
+}
+
+def gametestJar = tasks.register('gametestJar', Jar) {
+	from sourceSets.gametest.output
+	archiveClassifier = 'gametest'
+	destinationDirectory = layout.buildDirectory.dir('gametest')
+}
+
+configurations {
+	gametestLibraries
+	testImplementation.extendsFrom gametestLibraries
+	gametestImplementation.extendsFrom gametestLibraries
+	fabricInstaller
+	// Install published mod jars. Fabric API already nests its runtime modules.
+	productionRuntimeMods.transitive = false
 }
 
 dependencies {
-	// To change the versions see the gradle.properties file
+	def floodgate = "maven.modrinth:floodgate:${floodgate_version}"
+	def fabricApiMod = "net.fabricmc.fabric-api:fabric-api:${fabric_api_version}"
+
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"
 	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
 	implementation fabricApi.module('fabric-networking-api-v1', project.fabric_api_version)
 
 	compileOnly "org.geysermc.floodgate:api:${project.floodgate_api_version}"
 	// Reuse installed identity/configuration/skin utilities; nothing is bundled.
-	compileOnly "maven.modrinth:floodgate:${project.floodgate_version}"
-	runtimeOnly "maven.modrinth:floodgate:${project.floodgate_version}"
+	implementation floodgate
 	testImplementation "net.fabricmc:fabric-loader-junit:${project.loader_version}"
-	testImplementation "org.wiremock:wiremock-standalone:${project.wiremock_version}"
 	// The test loader also loads Floodgate, which independently requires Fabric API.
-	testRuntimeOnly "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
-	gametestImplementation "org.wiremock:wiremock-standalone:${project.wiremock_version}"
-	gametestImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+	testRuntimeOnly fabricApiMod
+	gametestLibraries "org.wiremock:wiremock-standalone:${project.wiremock_version}"
+	gametestImplementation fabricApiMod
+	productionRuntimeMods fabricApiMod
+	productionRuntimeMods fabricApi.module('fabric-client-gametest-api-v1', fabric_api_version)
+	productionRuntimeMods fabricApi.module('fabric-gametest-api-v1', fabric_api_version)
+	productionRuntimeMods floodgate
+	productionRuntimeMods files(gametestJar)
+	fabricInstaller 'net.fabricmc:fabric-installer:1.1.2'
+}
+
+loom.nestJars(gametestJar, configurations.gametestLibraries)
+
+def installGameTestServer = tasks.register('installGameTestServer', JavaExec) {
+	classpath = configurations.fabricInstaller
+	mainClass = 'net.fabricmc.installer.Main'
+	workingDir = layout.buildDirectory.dir('gametest/fabric-server').get().asFile
+	outputs.dir workingDir
+	args 'server', '-mcversion', minecraft_version, '-loader', loader_version, '-downloadMinecraft'
+}
+
+def clientGameTest = loom.runConfigs.clientGameTest
+def serverMods = files(tasks.named('jar'), configurations.productionRuntimeMods)
+clientGameTest.systemProperties.put('floodauth.test.serverMods', providers.provider { serverMods.asPath })
+
+tasks.named('runClientGameTest') {
+	dependsOn installGameTestServer, serverMods
+}
+
+tasks.register('runProductionClientGameTest', net.fabricmc.loom.task.prod.ClientProductionRunTask) {
+	dependsOn installGameTestServer, tasks.named('acceptGameTestEula')
+	runDir = clientGameTest.runDirectory
+	programArgs.addAll(clientGameTest.programArguments)
+	// Loom omits the 26.3 stack guard in production (FabricMC/fabric-loom#1624).
+	jvmArgs.addAll('-Dfabric.client.gametest', '-XX:StackShadowPages=32')
 }
 
 tasks.withType(ProcessResources).configureEach {

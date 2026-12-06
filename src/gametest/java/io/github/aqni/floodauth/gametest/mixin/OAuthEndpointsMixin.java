@@ -12,7 +12,7 @@ abstract class OAuthEndpointsMixin {
   @Inject(method = "microsoft", at = @At("HEAD"), cancellable = true, remap = false)
   private static void localServices(CallbackInfoReturnable<XboxAuthorization.Endpoints> cir) {
     String base = System.getProperty("floodauth.test.oauthUrl");
-    if (base == null) throw new IllegalStateException("OAuth fixture is not configured");
+    if (base == null) return;
     cir.setReturnValue(
         new XboxAuthorization.Endpoints(
             URI.create(base + "/devicecode"),

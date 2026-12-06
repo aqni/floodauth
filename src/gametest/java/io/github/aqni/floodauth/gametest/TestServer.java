@@ -13,13 +13,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Base64;
-import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 
-/** Reuses Loom's launch configuration/classpath; owns exactly one isolated server process. */
+/** Starts a dedicated Fabric server with the packaged mods in an isolated game directory. */
 final class TestServer implements AutoCloseable {
   private static final Gson JSON =
       new com.google.gson.GsonBuilder()
@@ -70,37 +69,23 @@ final class TestServer implements AutoCloseable {
           """
               .formatted(online));
       var portFile = directory.resolve("control-port");
-      // DLI consumes its system properties; the original JVM arguments retain Loom's config path.
-      String launchConfig =
-          java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments().stream()
-              .filter(a -> a.startsWith("-Dfabric.dli.config="))
-              .findFirst()
-              .orElseThrow();
-      var arguments =
-          List.of(
-              launchConfig,
-              "-Dfabric.dli.env=server",
-              "-Dfabric.dli.main=net.fabricmc.loader.impl.launch.knot.KnotServer",
-              "-Dfloodauth.test.oauthUrl=" + oauth.baseUrl(),
-              "-Dfloodauth.test.linkUrl=" + links.url(),
-              "-Dfloodauth.test.skinUrl=" + oauth.skins.url(),
-              "-Dfloodauth.test.controlFile=" + portFile,
-              "--enable-native-access=ALL-UNNAMED",
-              "--sun-misc-unsafe-memory-access=allow",
-              "-cp",
-              System.getProperty("java.class.path"),
-              "net.fabricmc.devlaunchinjector.Main",
-              "nogui");
-      // Windows command lines cannot hold Minecraft's full classpath. Java argument files can.
-      var argumentFile = directory.resolve("launch.args");
-      Files.writeString(
-          argumentFile,
-          arguments.stream()
-              .map(a -> "\"" + a.replace("\\", "\\\\").replace("\"", "\\\"") + "\"")
-              .collect(java.util.stream.Collectors.joining("\n")));
+      var install = Path.of("../../gametest/fabric-server").toAbsolutePath().normalize();
+      String serverMods =
+          System.getProperty("floodauth.test.serverMods", System.getProperty("fabric.addMods"));
       process =
           new ProcessBuilder(
-                  ProcessHandle.current().info().command().orElseThrow(), "@" + argumentFile)
+                  ProcessHandle.current().info().command().orElseThrow(),
+                  "-Dfabric.gameJarPath=" + install.resolve("server.jar"),
+                  "-Dfabric.addMods=" + serverMods,
+                  "-Dfloodauth.test.oauthUrl=" + oauth.baseUrl(),
+                  "-Dfloodauth.test.linkUrl=" + links.url(),
+                  "-Dfloodauth.test.skinUrl=" + oauth.skins.url(),
+                  "-Dfloodauth.test.controlFile=" + portFile,
+                  "--enable-native-access=ALL-UNNAMED",
+                  "--sun-misc-unsafe-memory-access=allow",
+                  "-jar",
+                  install.resolve("fabric-server-launch.jar").toString(),
+                  "nogui")
               .directory(directory.toFile())
               .redirectErrorStream(true)
               .redirectOutput(directory.resolve("server.log").toFile())
@@ -203,11 +188,12 @@ final class TestServer implements AutoCloseable {
     return Integer.parseInt(request("/native-login-timeouts", ""));
   }
 
-  void waitFor(ClientGameTestContext context, Predicate<LoginObservations.ServerState> predicate) {
+  LoginObservations.ServerState waitFor(
+      ClientGameTestContext context, Predicate<LoginObservations.ServerState> predicate) {
     long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
     do {
       var state = state();
-      if (predicate.test(state)) return;
+      if (predicate.test(state)) return state;
       check(System.nanoTime() < deadline, "Timed out waiting for dedicated server state: " + state);
       context.waitTick();
     } while (true);

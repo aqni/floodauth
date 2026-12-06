@@ -37,6 +37,8 @@ public final class LoginObservations {
       boolean checkingObsolete,
       boolean resolving,
       boolean queryObsolete,
+      boolean resolutionHandled,
+      String resolutionDisconnectReason,
       boolean dedicated,
       boolean online,
       boolean transfers,

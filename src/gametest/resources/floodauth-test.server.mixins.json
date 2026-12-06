@@ -9,7 +9,8 @@
     "OAuthEndpointsMixin",
     "SessionEndpointMixin",
     "NativeLoginTimeoutMixin",
-    "LoginHandoffMixin"
+    "LoginHandoffMixin",
+    "LoginAuthenticatorMixin"
   ],
   "injectors": {
     "defaultRequire": 1

@@ -21,7 +21,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import net.fabricmc.api.DedicatedServerModInitializer;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.fabricmc.fabric.api.networking.v1.context.PacketContext;
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.players.NameAndId;
 import net.minecraft.server.players.UserWhiteListEntry;
@@ -30,6 +32,10 @@ import net.minecraft.server.players.UserWhiteListEntry;
  * Fixed test commands, present only in the gametest mod and bound to an ephemeral loopback port.
  */
 public final class TestServerBootstrap implements DedicatedServerModInitializer {
+  public static final PacketContext.Key<Runnable> AUTHENTICATOR_FINISHED =
+      PacketContext.key(
+          Identifier.fromNamespaceAndPath("floodauth-test", "authenticator_finished"));
+
   private static final Gson JSON =
       new com.google.gson.GsonBuilder()
           .registerTypeAdapter(
@@ -165,9 +171,7 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
               yield "";
             }
             case "/expire-authentication" -> {
-              server
-                  .submit(() -> ServerLoginProbe.expireAuthentication(server))
-                  .get(5, TimeUnit.SECONDS);
+              server.submit(login::expireAuthentication).get(5, TimeUnit.SECONDS);
               yield "";
             }
             case "/ticket" -> {
