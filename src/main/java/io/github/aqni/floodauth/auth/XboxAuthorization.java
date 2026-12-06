@@ -4,8 +4,10 @@ import static io.github.aqni.floodauth.FloodAuthMod.LOGGER;
 
 import module java.base;
 
-import com.google.gson.JsonObject;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import net.lenni0451.commons.gson.elements.GsonObject;
 import net.lenni0451.commons.httpclient.HttpClient;
 import net.lenni0451.commons.httpclient.HttpResponse;
@@ -25,6 +27,7 @@ import net.raphimc.minecraftauth.xbl.data.XblConstants;
 import net.raphimc.minecraftauth.xbl.request.XblUserAuthenticateRequest;
 import net.raphimc.minecraftauth.xbl.request.XblUserProfileSettingsRequest;
 import net.raphimc.minecraftauth.xbl.request.XblXstsAuthorizeRequest;
+import org.slf4j.event.Level;
 
 /** Bounded synchronous Xbox operations; callers choose the executor and own their results. */
 public final class XboxAuthorization {
@@ -215,7 +218,7 @@ public final class XboxAuthorization {
         return pending(grant, interval, Math.max(interval, error.retryAfterNanos));
       }
       if (response.status() == 400) {
-        return handleTokenError(grant, response.body());
+        return handleTokenError(grant, response);
       }
       var token = response.requireSuccess();
       if (!"Bearer".equalsIgnoreCase(token.reqString("token_type"))
@@ -238,19 +241,21 @@ public final class XboxAuthorization {
     }
   }
 
-  private DeviceGrant handleTokenError(DeviceGrant grant, GsonObject response) {
-    String error = response.reqString("error");
-    if (error.equals("authorization_pending") || error.equals("slow_down")) {
-      long interval =
-          grant.intervalNanos + (error.equals("slow_down") ? Duration.ofSeconds(5).toNanos() : 0);
-      return pending(grant, interval, interval);
-    }
-    throw failure(
-        switch (error) {
-          case "authorization_declined", "access_denied" -> "Authorization declined";
-          case "expired_token" -> "Device code expired";
-          default -> "Microsoft authorization failed";
-        });
+  private DeviceGrant handleTokenError(DeviceGrant grant, Response response) {
+    String error = response.body().getString("error");
+    return switch (error) {
+      case "authorization_pending" -> pending(grant, grant.intervalNanos, grant.intervalNanos);
+      case "slow_down" -> {
+        long interval = grant.intervalNanos + Duration.ofSeconds(5).toNanos();
+        yield pending(grant, interval, interval);
+      }
+      case "authorization_declined", "access_denied" ->
+          throw response.rejected(Level.INFO, "Authorization declined");
+      case "expired_token" -> throw response.rejected(Level.INFO, "Device code expired");
+      case "code_expired" -> throw response.rejected(Level.INFO, "Microsoft authorization failed");
+      case null -> throw response.rejected(Level.WARN, "Invalid authentication response");
+      default -> throw response.rejected(Level.WARN, "Microsoft authorization failed");
+    };
   }
 
   private DeviceGrant pending(DeviceGrant grant, long intervalNanos, long delayNanos) {
@@ -296,7 +301,28 @@ public final class XboxAuthorization {
     return uri;
   }
 
-  private record Response(HttpResponse raw, GsonObject body) {
+  private record Response(String stage, HttpResponse raw, GsonObject body) {
+    private static final Set<String> OAUTH_ERRORS =
+        Set.of(
+            "authorization_declined",
+            "access_denied",
+            "expired_token",
+            "code_expired",
+            "authorization_pending",
+            "slow_down",
+            "invalid_grant",
+            "bad_verification_code",
+            "invalid_client",
+            "invalid_scope",
+            "unauthorized_client",
+            "unsupported_grant_type",
+            "invalid_request",
+            "interaction_required",
+            "consent_required",
+            "login_required",
+            "server_error",
+            "temporarily_unavailable");
+
     int status() {
       return raw.getStatusCode();
     }
@@ -312,8 +338,54 @@ public final class XboxAuthorization {
 
     GsonObject requireSuccess() {
       if (status() < 200 || status() >= 300)
-        throw failure("Authentication service rejected the request");
+        throw rejected(Level.WARN, "Authentication service rejected the request");
       return body;
+    }
+
+    Failure rejected(Level level, String reason) {
+      logFailure(level);
+      return failure(reason);
+    }
+
+    void logFailure(Level level) {
+      var log = LOGGER.atLevel(level);
+      var json = body == null ? null : body.getJsonObject();
+      if (stage.equals("devicecode") || stage.equals("token")) {
+        String error = body == null ? null : body.getString("error");
+        var codes =
+            json != null && json.get("error_codes") instanceof JsonArray array
+                ? array.asList().stream()
+                    .limit(8)
+                    .flatMapToLong(value -> diagnosticCode(value, Integer.MAX_VALUE).stream())
+                    .boxed()
+                    .toList()
+                : List.of();
+        log.log(
+            "Authentication HTTP failure: stage={}, status={}, jsonValid={}, error={}, error_codes={}",
+            stage,
+            status(),
+            json != null,
+            error != null && OAUTH_ERRORS.contains(error) ? error : "unrecognized",
+            codes);
+      } else {
+        var xerr = diagnosticCode(json == null ? null : json.get("XErr"), 0xffff_ffffL);
+        log.log(
+            "Authentication HTTP failure: stage={}, status={}, jsonValid={}, xerr={}",
+            stage,
+            status(),
+            json != null,
+            xerr.isPresent() ? Long.toString(xerr.getAsLong()) : "unrecognized");
+      }
+    }
+
+    private static OptionalLong diagnosticCode(JsonElement value, long max) {
+      if (value instanceof JsonPrimitive number
+          && number.isNumber()
+          && number.getAsString().matches("[0-9]{1,10}")) {
+        long code = Long.parseLong(number.getAsString());
+        if (code <= max) return OptionalLong.of(code);
+      }
+      return OptionalLong.empty();
     }
   }
 
@@ -322,16 +394,16 @@ public final class XboxAuthorization {
     private final HttpClient client =
         clients.get().setRetryConfig(new RetryConfig(0, 0, ignored -> RetryAction.NO_RETRY));
     private final long deadlineNanos;
-    private String lastStage;
-    private boolean successfulResponse;
+    private String lastSuccessfulStage;
 
     private Exchange(long deadlineNanos) {
       this.deadlineNanos = deadlineNanos;
     }
 
     void logInvalidResponse(String reason) {
-      if (successfulResponse)
-        LOGGER.warn("Authentication response rejected: stage={}, reason={}", lastStage, reason);
+      if (lastSuccessfulStage != null)
+        LOGGER.warn(
+            "Authentication response rejected: stage={}, reason={}", lastSuccessfulStage, reason);
     }
 
     void ensureActive() throws InterruptedException {
@@ -343,8 +415,7 @@ public final class XboxAuthorization {
     }
 
     Response send(String stage, HttpRequest request) throws InterruptedException {
-      lastStage = stage;
-      successfulResponse = false;
+      lastSuccessfulStage = null;
       ensureActive();
       long remaining = Math.min(requestTimeout.toNanos(), deadlineNanos - clock.getAsLong());
       if (remaining <= 0) {
@@ -357,14 +428,17 @@ public final class XboxAuthorization {
         var response = client.execute(request);
         ensureActive();
         int status = response.getStatusCode();
-        JsonObject body = null;
+        GsonObject body = null;
         try {
-          body = JsonParser.parseString(response.getContent().getAsString()).getAsJsonObject();
+          body =
+              new GsonObject(
+                  JsonParser.parseString(response.getContent().getAsString()).getAsJsonObject());
         } catch (RuntimeException ignored) {
           // Never log parser exceptions: they may embed response bodies or credentials.
         }
-        AuthenticationDiagnostics.logResponse(stage, status, body);
+        var result = new Response(stage, response, body);
         if (status == 429 || status >= 500) {
+          result.logFailure(Level.WARN);
           long delay =
               response
                   .getFirstHeader("Retry-After")
@@ -372,9 +446,9 @@ public final class XboxAuthorization {
                   .orElse(0L);
           throw Failure.unavailable(delay);
         }
-        if (body == null) throw failure("Invalid authentication response");
-        successfulResponse = status >= 200 && status < 300;
-        return new Response(response, new GsonObject(body));
+        if (body == null) throw result.rejected(Level.WARN, "Invalid authentication response");
+        if (status >= 200 && status < 300) lastSuccessfulStage = stage;
+        return result;
       } catch (IOException error) {
         if (error.getCause() instanceof InterruptedException interrupted) throw interrupted;
         LOGGER.warn(

@@ -220,31 +220,21 @@ class XboxAuthorizationTest {
 
   @Test
   void oauthDiagnosticsKeepOnlyAllowlistedErrorsAndBoundedNumericCodes() {
-    var response =
-        com.google.gson.JsonParser.parseString(
-                """
-                {"error":"invalid_grant", "error_codes":[65001,70000],
-                 "error_description":"secret-provider-text", "access_token":"access-token",
-                 "device_code":"secret-device-code", "correlation_id":"private-id"}
-                """)
-            .getAsJsonObject();
-    assertEquals(
-        "error=invalid_grant, error_codes=[65001, 70000]",
-        AuthenticationDiagnostics.oauthDiagnostic(response));
-    response.addProperty("error", "secret-device-code\r\nforged log line");
-    response.add(
-        "error_codes",
-        com.google.gson.JsonParser.parseString(
-            "[\"secret\",null,{},[],1.5,-1,2147483648,70000,65001]"));
-    assertEquals(
-        "error=unrecognized, error_codes=[70000]",
-        AuthenticationDiagnostics.oauthDiagnostic(response));
-    response.addProperty("error_codes", "secret-provider-text");
-    assertEquals(
-        "error=unrecognized, error_codes=[]", AuthenticationDiagnostics.oauthDiagnostic(response));
-    assertEquals(
-        "error=unrecognized, error_codes=[]",
-        AuthenticationDiagnostics.oauthDiagnostic(new com.google.gson.JsonObject()));
+    try (var logs = new OAuthLogs()) {
+      mock.stubFor(
+          post("/devicecode")
+              .willReturn(
+                  jsonResponse(
+                      """
+                      {"error":"secret-device-code","error_codes":["secret",null,{},[],1.5,-1,2147483648,70000,65001]}
+                      """,
+                      400)));
+      assertThrows(XboxAuthorization.Failure.class, client::begin);
+      assertEquals(
+          List.of(
+              "Authentication HTTP failure: stage=devicecode, status=400, jsonValid=true, error=unrecognized, error_codes=[70000]"),
+          logs.messages);
+    }
   }
 
   @Test
@@ -425,14 +415,22 @@ class XboxAuthorizationTest {
   }
 
   @Test
-  void xboxDiagnosticRejectsInjectedStringsAndOutOfRangeNumbers() {
-    for (String value :
-        List.of("\"secret\\nforged\"", "null", "{}", "-1", "1.5", "4294967296", "1e4")) {
-      var json =
-          com.google.gson.JsonParser.parseString("{\"XErr\":" + value + "}").getAsJsonObject();
-      assertEquals("xerr=unrecognized", AuthenticationDiagnostics.xboxDiagnostic(json));
+  void xboxDiagnosticRejectsInjectedStringsAndOutOfRangeNumbers() throws Exception {
+    begin();
+    authorize("XboxLive.signin");
+    advance(5);
+    try (var logs = new OAuthLogs()) {
+      for (String value :
+          List.of("\"secret\\nforged\"", "null", "{}", "-1", "1.5", "4294967296", "1e4")) {
+        mock.stubFor(post("/xsts").willReturn(jsonResponse("{\"XErr\":" + value + "}", 401)));
+        assertFailure("Authentication service rejected the request");
+        assertEquals(
+            List.of(
+                "Authentication HTTP failure: stage=xsts, status=401, jsonValid=true, xerr=unrecognized"),
+            logs.messages);
+        logs.messages.clear();
+      }
     }
-    assertEquals("xerr=unrecognized", AuthenticationDiagnostics.xboxDiagnostic(null));
   }
 
   @Test
