@@ -6,6 +6,7 @@
     "PlayerListMixin",
     "ConfigurationMixin",
     "FloodgateHttpMixin",
+    "SkinEndpointMixin",
     "OAuthEndpointsMixin",
     "SessionEndpointMixin",
     "NativeLoginTimeoutMixin",
