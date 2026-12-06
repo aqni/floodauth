@@ -30,7 +30,9 @@ bin/
 
 # fabric
 
+.fabric/
 run/
+/logs/
 
 # java
 

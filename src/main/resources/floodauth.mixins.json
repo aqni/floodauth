@@ -3,7 +3,14 @@
 	"package": "io.github.aqni.floodauth.mixin",
 	"compatibilityLevel": "JAVA_25",
 	"mixins": [
-		"ExampleMixin"
+		"HandshakeListenerMixin",
+		"ConfigurationAccess",
+		"AuthorizationMixin",
+		"LoginListenerMixin",
+		"LoginAuthenticatorMixin",
+		"FloodgateAccess",
+		"FloodgateModAccess",
+		"ProfileResolverMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

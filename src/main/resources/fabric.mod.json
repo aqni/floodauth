@@ -3,36 +3,24 @@
 	"id": "floodauth",
 	"version": "${version}",
 	"name": "FloodAuth",
-	"description": "This is an example description! Tell everyone what your mod is about!",
+	"description": "Java session authentication and Xbox sign-in for Fabric servers.",
 	"authors": [
-		"Me!"
+		"AN Qi"
 	],
-	"contact": {
-		"homepage": "https://fabricmc.net/",
-		"sources": "https://github.com/FabricMC/fabric-example-mod"
-	},
-	"license": "CC0-1.0",
+	"license": "MIT",
 	"icon": "assets/floodauth/icon.png",
-	"environment": "*",
+	"environment": "server",
 	"entrypoints": {
-		"main": [
-			"io.github.aqni.floodauth.FloodAuth"
-		],
-		"client": [
-			"io.github.aqni.floodauth.client.FloodAuthClient"
-		]
+		"server": ["io.github.aqni.floodauth.FloodAuthMod"]
 	},
 	"mixins": [
-		"floodauth.mixins.json",
-		{
-			"config": "floodauth.client.mixins.json",
-			"environment": "client"
-		}
+		"floodauth.mixins.json"
 	],
 	"depends": {
 		"fabricloader": ">=0.20.1",
 		"minecraft": "~26.3",
 		"java": ">=25",
-		"fabric-api": "*"
+		"fabric-networking-api-v1": ">=6.4.2",
+		"floodgate": "*"
 	}
 }

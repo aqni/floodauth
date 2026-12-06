@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "floodauth-test",
+  "version": "${version}",
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "server": ["io.github.aqni.floodauth.gametest.TestServerBootstrap"],
+    "fabric-client-gametest": ["io.github.aqni.floodauth.gametest.AuthenticationTest"]
+  },
+  "mixins": [
+    "floodauth-test.mixins.json",
+    {"config": "floodauth-test.server.mixins.json", "environment": "server"}
+  ],
+  "depends": {"fabric-api": "*"}
+}
