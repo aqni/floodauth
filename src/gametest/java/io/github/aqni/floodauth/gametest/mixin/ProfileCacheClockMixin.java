@@ -3,15 +3,14 @@ package io.github.aqni.floodauth.gametest.mixin;
 import com.google.common.base.Ticker;
 import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import io.github.aqni.floodauth.profile.FloodgateProfileGameTest;
-import net.minecraft.server.MinecraftServer;
+import io.github.aqni.floodauth.profile.FloodgateProfiles;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
-@Mixin(value = MinecraftServer.class, priority = 1100)
+@Mixin(value = FloodgateProfiles.class, remap = false)
 abstract class ProfileCacheClockMixin {
   @ModifyExpressionValue(
-      method = "floodauth$newProfileCache",
-      remap = false,
+      method = "<init>",
       at =
           @At(
               value = "INVOKE",

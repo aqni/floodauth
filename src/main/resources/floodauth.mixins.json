@@ -9,7 +9,8 @@
 		"LoginAuthenticatorMixin",
 		"FloodgateAccess",
 		"FloodgateModAccess",
-		"MinecraftServerMixin"
+		"MinecraftServerMixin",
+		"ProfileConstruction$Factory"
 	],
 	"injectors": {
 		"defaultRequire": 1
