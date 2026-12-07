@@ -5,10 +5,10 @@ import static io.github.aqni.floodauth.FloodAuthMod.LOGGER;
 import com.google.common.cache.Cache;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.mojang.authlib.GameProfile;
+import com.mojang.datafixers.util.Pair;
 import io.github.aqni.floodauth.auth.Xuid;
 import io.github.aqni.floodauth.mixin.FloodgateAccess;
 import io.github.aqni.floodauth.mixin.FloodgateModAccess;
-import io.github.aqni.floodauth.profile.FloodgateProfiles.ServerCache.Query;
 import java.util.concurrent.ExecutionException;
 import net.minecraft.server.MinecraftServer;
 import org.geysermc.floodgate.api.FloodgateApi;
@@ -18,13 +18,24 @@ import org.geysermc.floodgate.core.util.LanguageManager;
 import org.geysermc.floodgate.mod.FloodgateMod;
 import org.geysermc.floodgate.util.BedrockData;
 
-record XboxProfileQuery(MinecraftServer server, String gamertag, Xuid xuid) implements Query {
-  @Override
-  public ProfileResolution cachedIn(Cache<Query, ProfileResolution> cache) {
+/** A lookup issued by FloodgateProfiles for a specific server. */
+public final class XboxProfileQuery {
+  private final MinecraftServer server;
+  private final String gamertag;
+  private final Xuid xuid;
+
+  XboxProfileQuery(MinecraftServer server, String gamertag, Xuid xuid) {
+    this.server = server;
+    this.gamertag = gamertag;
+    this.xuid = xuid;
+  }
+
+  public ProfileResolution cachedIn(Cache<Pair<String, Xuid>, ProfileResolution> cache) {
+    var key = Pair.of(gamertag, xuid);
     try {
-      var result = cache.get(this, this::resolve);
+      var result = cache.get(key, this::resolve);
       // A player may link their account and retry immediately after rejection.
-      if (result instanceof ProfileResolution.Rejected) cache.asMap().remove(this, result);
+      if (result instanceof ProfileResolution.Rejected) cache.asMap().remove(key, result);
       return result;
     } catch (ExecutionException error) {
       throw new UncheckedExecutionException(error.getCause());
