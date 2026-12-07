@@ -15,10 +15,10 @@ import org.geysermc.floodgate.api.FloodgateApi;
 import org.geysermc.floodgate.core.skin.SkinDataImpl;
 
 /** Signed textures for a Java Profile; no Floodgate player or PLAY lifecycle is involved. */
-public final class FloodgateSkin {
+final class FloodgateSkin {
   private FloodgateSkin() {}
 
-  public static PropertyMap properties(Xuid xuid) {
+  static PropertyMap properties(Xuid xuid) {
     long started = System.nanoTime();
     try {
       var response =
