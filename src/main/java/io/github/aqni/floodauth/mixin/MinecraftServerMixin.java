@@ -1,19 +1,20 @@
 package io.github.aqni.floodauth.mixin;
 
+import io.github.aqni.floodauth.auth.Xuid;
 import io.github.aqni.floodauth.profile.FloodgateProfiles;
-import io.github.aqni.floodauth.profile.ServerProfileHolder;
+import io.github.aqni.floodauth.profile.ProfileResolution;
 import net.minecraft.server.MinecraftServer;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 
 @Mixin(MinecraftServer.class)
-abstract class MinecraftServerMixin implements ServerProfileHolder {
+abstract class MinecraftServerMixin implements FloodgateProfiles {
   @Unique
   private final FloodgateProfiles floodauth$profiles =
       ProfileConstruction.Factory.floodauth$newProfiles((MinecraftServer) (Object) this);
 
   @Override
-  public final FloodgateProfiles floodauth$profiles() {
-    return floodauth$profiles;
+  public final ProfileResolution get(String gamertag, Xuid xuid) {
+    return floodauth$profiles.get(gamertag, xuid);
   }
 }
