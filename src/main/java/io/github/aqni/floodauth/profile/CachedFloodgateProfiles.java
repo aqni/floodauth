@@ -32,7 +32,7 @@ public final class CachedFloodgateProfiles implements FloodgateProfiles {
           .ticker(Ticker.systemTicker())
           .build();
 
-  private CachedFloodgateProfiles(MinecraftServer server) {
+  public CachedFloodgateProfiles(MinecraftServer server) {
     this.server = server;
   }
 
