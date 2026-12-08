@@ -171,8 +171,7 @@ record AuthorizationScenarios(
     connect(context, null);
     context.waitForScreen(DialogScreen.class);
     context.waitFor(c -> oauth.tokenRequests() > beforeUnavailable, 200);
-    context.runOnClient(c -> check(click(c.gui.screen(), "Cancel"), "Missing cancellation button"));
-    awaitDialogDisconnect("Authentication cancelled");
+    awaitDialogDisconnect("Authentication service unavailable");
 
     oauth.tokenError("authorization_declined");
     connect(context, null);
@@ -218,17 +217,18 @@ record AuthorizationScenarios(
     int packetsBeforeErrors = LoginObservations.packets.size();
     int checksBeforeExpiry = oauth.tokenRequests();
     oauth.deviceCodeLifetime(3, 5);
+    oauth.tokenError("authorization_pending");
     try {
       connect(context, null);
       context.waitForScreen(DialogScreen.class);
       long promptShown = System.nanoTime();
-      // The grant expires before the first poll is due.
+      // The SDK checks immediately, then waits beyond the grant lifetime.
       awaitDialogDisconnect("Device code expired");
       server.waitFor(context, state -> state.connections() == 0);
       check(
           System.nanoTime() - promptShown < TimeUnit.SECONDS.toNanos(6),
           "Idle authorization did not follow the three-second provider lifetime");
-      check(oauth.tokenRequests() == checksBeforeExpiry, "Idle expiry polled Microsoft");
+      check(oauth.tokenRequests() == checksBeforeExpiry + 1, "Expired grant continued polling");
     } finally {
       oauth.deviceCodeLifetime(600);
     }

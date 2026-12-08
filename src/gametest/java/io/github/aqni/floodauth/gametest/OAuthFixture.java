@@ -17,7 +17,7 @@ public final class OAuthFixture implements AutoCloseable {
 
   public OAuthFixture() {
     server.addMockServiceRequestListener((request, response) -> {
-      if (request.getUrl().equals("/consumers/oauth2/v2.0/token")) tokenRequests.incrementAndGet();
+      if (request.getUrl().equals("/oauth20_token.srf")) tokenRequests.incrementAndGet();
     });
     server.start();
     server.stubFor(get("/blockedservers").willReturn(ok("")));
@@ -108,7 +108,7 @@ public final class OAuthFixture implements AutoCloseable {
 
   void deviceCodeLifetime(int seconds, int interval) {
     server.stubFor(
-        post("/consumers/oauth2/v2.0/devicecode")
+        post("/oauth20_connect.srf")
             .withRequestBody(containing("scope=XboxLive.signin"))
             .willReturn(
                 okJson(
@@ -151,17 +151,20 @@ public final class OAuthFixture implements AutoCloseable {
   }
 
   void tokenUnavailable() {
-    server.stubFor(post("/consumers/oauth2/v2.0/token").willReturn(aResponse().withStatus(503)));
+    server.stubFor(post("/oauth20_token.srf").willReturn(aResponse().withStatus(503)));
   }
 
   public void tokenError(String error) {
     server.stubFor(
-        post("/consumers/oauth2/v2.0/token")
+        post("/oauth20_token.srf")
             .willReturn(
                 aResponse()
                     .withStatus(400)
                     .withHeader("Content-Type", "application/json")
-                    .withBody("{\"error\":\"" + error + "\"}")));
+                    .withBody(
+                        "{\"error\":\""
+                            + error
+                            + "\",\"error_description\":\"Fixture authorization error\"}")));
   }
 
   public void authorize() {
@@ -170,13 +173,13 @@ public final class OAuthFixture implements AutoCloseable {
 
   public void authorize(int delayMs) {
     server.stubFor(
-        post("/consumers/oauth2/v2.0/token")
+        post("/oauth20_token.srf")
             .withRequestBody(containing("grant_type="))
             .withRequestBody(containing("device_code=test-device-secret"))
             .willReturn(
                 okJson(
                         """
-                        {"token_type":"Bearer","access_token":"test-access-token","scope":"XboxLive.signin"}
+                        {"expires_in":3600,"token_type":"Bearer","access_token":"test-access-token","scope":"XboxLive.signin"}
                         """)
                     .withFixedDelay(delayMs)));
   }
@@ -186,7 +189,7 @@ public final class OAuthFixture implements AutoCloseable {
   }
 
   public int deviceCodeRequests() {
-    return server.findAll(postRequestedFor(urlEqualTo("/consumers/oauth2/v2.0/devicecode"))).size();
+    return server.findAll(postRequestedFor(urlEqualTo("/oauth20_connect.srf"))).size();
   }
 
   public int profileRequests() {
