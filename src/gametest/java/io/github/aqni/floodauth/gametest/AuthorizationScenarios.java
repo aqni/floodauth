@@ -160,6 +160,7 @@ record AuthorizationScenarios(
   void verifyDenialAndCancellation() {
     int operations = server.state().operations().size();
     int packetsBeforeErrors = LoginObservations.packets.size();
+    oauth.tokenError("authorization_pending");
     connect(context, null);
     context.waitForScreen(DialogScreen.class);
     context.runOnClient(
