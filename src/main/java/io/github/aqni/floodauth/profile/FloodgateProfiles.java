@@ -25,15 +25,20 @@ public final class FloodgateProfiles {
   private record Key(String gamertag, Xuid xuid) {}
 
   private final MinecraftServer server;
-  private final Cache<Key, ProfileResolution> cache =
-      CacheBuilder.newBuilder()
-          .expireAfterAccess(Duration.ofMinutes(10))
-          .maximumSize(256)
-          .ticker(Ticker.systemTicker())
-          .build();
+  private final Cache<Key, ProfileResolution> cache;
 
   public FloodgateProfiles(MinecraftServer server) {
+    this(server, Ticker.systemTicker());
+  }
+
+  FloodgateProfiles(MinecraftServer server, Ticker ticker) {
     this.server = server;
+    this.cache =
+        CacheBuilder.newBuilder()
+            .expireAfterAccess(Duration.ofMinutes(10))
+            .maximumSize(256)
+            .ticker(ticker)
+            .build();
   }
 
   public static FloodgateProfiles of(MinecraftServer server) {
