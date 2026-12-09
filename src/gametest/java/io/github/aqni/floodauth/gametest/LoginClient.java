@@ -26,8 +26,8 @@ final class LoginClient {
   private LoginClient() {}
 
   static void verifySignInDialog(ClientGameTestContext context) {
-    context.waitForScreen(DialogScreen.class);
-    context.waitTicks(10);
+    context.waitFor(
+        c -> c.gui.screen() instanceof DialogScreen<?> && findBody(c.gui.screen()) != null);
     context.runOnClient(c -> {
       var original = c.gui.screen();
       var body = findBody(original);

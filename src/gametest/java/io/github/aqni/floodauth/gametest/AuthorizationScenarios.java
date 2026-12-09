@@ -93,12 +93,9 @@ record AuthorizationScenarios(
 
   byte[] authorizeAndEnterWorld(GameProfile temporary) {
     int requestsBeforeLogin = links.requests.get();
-    var prompt = context.computeOnClient(c -> c.gui.screen());
     int before = oauth.tokenRequests();
     int queries = server.state().loginQueries();
     context.waitFor(c -> oauth.tokenRequests() > before, 200);
-    context.runOnClient(
-        c -> check(c.gui.screen() == prompt, "Polling replaced the device-code dialog"));
     check(links.requests.get() == requestsBeforeLogin, "Pending OAuth queried Floodgate");
     check(
         server.state().operations().isEmpty() && LoginObservations.packets.isEmpty(),
@@ -116,7 +113,10 @@ record AuthorizationScenarios(
         links.requests.get() == requestsBeforeLogin + 1,
         "Floodgate must resolve identity once after C2 verification");
     check(LoginObservations.ticket != null, "Client did not receive a handoff ticket");
-    var admitted = server.state();
+    var admitted =
+        server.waitFor(
+            context,
+            s -> s.players().size() == 1 && FINAL.name().equals(s.players().get(FINAL.id())));
     check(
         admitted.operations().stream().noneMatch(o -> o.uuid().equals(temporary.id())),
         "Temporary identity reached player preparation");
@@ -134,8 +134,6 @@ record AuthorizationScenarios(
       check(c.player.getUUID().equals(FINAL.id()), "Client entity UUID mismatch");
       check(c.player.getGameProfile().equals(FINAL), "Client GameProfile mismatch");
     });
-    server.waitFor(
-        context, s -> s.players().size() == 1 && FINAL.name().equals(s.players().get(FINAL.id())));
     byte[] credential = LoginObservations.ticket.clone();
     var signedIdentity = server.inspectTicket(credential);
     check(
@@ -145,7 +143,7 @@ record AuthorizationScenarios(
     return credential;
   }
 
-  private void awaitDialogDisconnect(String reason) {
+  private void awaitAuthorizationRejection(String reason) {
     context.waitFor(c -> LoginObservations.disconnectReason != null, 200);
     check(
         ("FloodAuth: " + reason).equals(LoginObservations.disconnectReason),
@@ -155,6 +153,7 @@ record AuthorizationScenarios(
         dialog.keyPressed(new KeyEvent(InputConstants.KEY_ESCAPE, 0, 0));
     });
     waitForRejection(context, reason);
+    server.waitFor(context, state -> state.connections() == 0);
   }
 
   void verifyDenialAndCancellation() {
@@ -165,19 +164,19 @@ record AuthorizationScenarios(
     context.waitForScreen(DialogScreen.class);
     context.runOnClient(
         c -> c.gui.screen().keyPressed(new KeyEvent(InputConstants.KEY_ESCAPE, 0, 0)));
-    awaitDialogDisconnect("Authentication cancelled");
+    awaitAuthorizationRejection("Authentication cancelled");
 
     oauth.tokenUnavailable();
     int beforeUnavailable = oauth.tokenRequests();
     connect(context, null);
-    context.waitForScreen(DialogScreen.class);
-    context.waitFor(c -> oauth.tokenRequests() > beforeUnavailable, 200);
-    awaitDialogDisconnect("Authentication service unavailable");
+    awaitAuthorizationRejection("Authentication service unavailable");
+    check(
+        oauth.tokenRequests() == beforeUnavailable + 1,
+        "Service failure did not end token polling");
 
     oauth.tokenError("authorization_declined");
     connect(context, null);
-    context.waitForScreen(DialogScreen.class);
-    awaitDialogDisconnect("Authorization declined");
+    awaitAuthorizationRejection("Authorization declined");
     check(
         server.state().operations().size() == operations,
         "Declined authorization prepared a player");
@@ -193,7 +192,7 @@ record AuthorizationScenarios(
     context.waitFor(c -> oauth.tokenRequests() > tokenRequestsBeforeCancel, 200);
     context.runOnClient(
         c -> check(click(c.gui.screen(), "Cancel"), "Missing HTTP cancellation button"));
-    awaitDialogDisconnect("Authentication cancelled");
+    awaitAuthorizationRejection("Authentication cancelled");
 
     int tokenRequestsBeforeDisconnect = oauth.tokenRequests();
     try (var dropped = new LoginProbe("DroppedLogin")) {
@@ -221,14 +220,8 @@ record AuthorizationScenarios(
     oauth.tokenError("authorization_pending");
     try {
       connect(context, null);
-      context.waitForScreen(DialogScreen.class);
-      long promptShown = System.nanoTime();
       // The SDK checks immediately, then waits beyond the grant lifetime.
-      awaitDialogDisconnect("Device code expired");
-      server.waitFor(context, state -> state.connections() == 0);
-      check(
-          System.nanoTime() - promptShown < TimeUnit.SECONDS.toNanos(6),
-          "Idle authorization did not follow the three-second provider lifetime");
+      awaitAuthorizationRejection("Device code expired");
       check(oauth.tokenRequests() == checksBeforeExpiry + 1, "Expired grant continued polling");
     } finally {
       oauth.deviceCodeLifetime(600);

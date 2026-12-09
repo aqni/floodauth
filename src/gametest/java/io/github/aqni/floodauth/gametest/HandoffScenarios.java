@@ -22,7 +22,7 @@ record HandoffScenarios(
   void replacePlayerAndReuseTicket(byte[] credential) {
     int deviceRequests = oauth.deviceCodeRequests();
     int identityRequests = links.requests.get();
-    // C1 is gone; the same credential independently authenticates another connection.
+    // The same credential independently authenticates another connection.
     try (var replacement = new LoginProbe(credential)) {
       replacement.awaitProfile(context);
       check(replacement.profile.equals(FINAL), "Replacement final Profile mismatch");
@@ -44,6 +44,8 @@ record HandoffScenarios(
     check(
         oauth.deviceCodeRequests() == deviceRequests && links.requests.get() == identityRequests,
         "Independent C2 must reuse the cached identity without invoking C1 authentication");
+    server.waitFor(
+        context, s -> s.players().size() == 1 && FINAL.name().equals(s.players().get(FINAL.id())));
     disconnect(context);
     server.waitFor(context, s -> s.players().isEmpty());
   }
@@ -187,9 +189,10 @@ record HandoffScenarios(
               .equals(PlayerList.DUPLICATE_LOGIN_DISCONNECT_MESSAGE.getString()),
           "Second Configuration failed for a reason other than vanilla duplicate UUID rejection");
       check(first.isAcceptingMessages(), "Vanilla rejected the first admitted connection");
+      var admitted = server.state();
       check(
-          server.state().players().size() == 1
-              && LINKED.name().equals(server.state().players().get(LINKED.id())),
+          admitted.players().size() == 1
+              && LINKED.name().equals(admitted.players().get(LINKED.id())),
           "Duplicate UUID entered the world");
       LoggerFactory.getLogger("floodauth-test")
           .info(
