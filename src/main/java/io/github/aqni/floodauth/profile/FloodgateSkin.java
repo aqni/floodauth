@@ -5,35 +5,47 @@ import static io.github.aqni.floodauth.FloodAuthMod.LOGGER;
 import com.google.common.collect.ImmutableMultimap;
 import com.google.common.hash.Hashing;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import com.mojang.authlib.properties.Property;
 import com.mojang.authlib.properties.PropertyMap;
 import io.github.aqni.floodauth.auth.Xuid;
-import io.github.aqni.floodauth.mixin.FloodgateAccess;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import org.geysermc.floodgate.api.FloodgateApi;
-import org.geysermc.floodgate.core.skin.SkinDataImpl;
 
 /** Signed textures for a Java Profile; no Floodgate player or PLAY lifecycle is involved. */
 final class FloodgateSkin {
+  private static final URI SKIN_ENDPOINT = URI.create("https://api.geysermc.org/v2/skin/");
+
   private FloodgateSkin() {}
 
   static PropertyMap properties(Xuid xuid) {
     long started = System.nanoTime();
     try {
-      var response =
-          ((FloodgateAccess) FloodgateApi.getInstance())
-              .httpClient()
-              .get("https://api.geysermc.org/v2/skin/" + xuid);
-      var properties =
-          response == null
-              ? PropertyMap.EMPTY
-              : read(response.getHttpCode(), response.getResponse());
-      boolean notFound =
-          response != null
-              && response.getHttpCode() == 200
-              && response.getResponse() != null
-              && response.getResponse().size() == 0;
+      var connection =
+          (HttpURLConnection) SKIN_ENDPOINT.resolve(xuid.toString()).toURL().openConnection();
+      int status;
+      JsonObject body = null;
+      try {
+        connection.setConnectTimeout(3000);
+        connection.setReadTimeout(5000);
+        connection.setRequestProperty("User-Agent", "FloodAuth");
+        status = connection.getResponseCode();
+        if (status == 200) {
+          try (var reader =
+              new InputStreamReader(connection.getInputStream(), StandardCharsets.UTF_8)) {
+            var json = JsonParser.parseReader(reader);
+            if (json.isJsonObject()) body = json.getAsJsonObject();
+          }
+        }
+      } finally {
+        connection.disconnect();
+      }
+      var properties = read(status, body);
+      boolean notFound = status == 200 && body != null && body.size() == 0;
       var level = diagnosticLevel(properties, notFound);
       if (LOGGER.isEnabledForLevel(level))
         LOGGER
@@ -42,12 +54,9 @@ final class FloodgateSkin {
                 "Bedrock skin query: xuid={}, elapsedMs={}, {}",
                 xuid,
                 (System.nanoTime() - started) / 1_000_000,
-                diagnostic(
-                    response == null ? -1 : response.getHttpCode(),
-                    response == null ? null : response.getResponse(),
-                    properties));
+                diagnostic(status, body, properties));
       return properties;
-    } catch (RuntimeException error) {
+    } catch (IOException | RuntimeException error) {
       Throwable cause = error;
       for (int i = 0; i < 4 && cause.getCause() != null; i++) cause = cause.getCause();
       // Upstream exceptions can contain response bodies or URLs. Log class names only.
@@ -116,22 +125,19 @@ final class FloodgateSkin {
     if (status != 200 || json == null) {
       return PropertyMap.EMPTY;
     }
-    try {
-      for (String key : new String[] {"value", "signature"}) {
-        if (!(json.get(key) instanceof JsonPrimitive field) || !field.isString()) {
-          return PropertyMap.EMPTY;
-        }
-        var text = field.getAsString();
-        if (text.isBlank() || text.indexOf('\0') >= 0) {
-          return PropertyMap.EMPTY;
-        }
+    for (String key : new String[] {"value", "signature"}) {
+      if (!(json.get(key) instanceof JsonPrimitive field) || !field.isString()) {
+        return PropertyMap.EMPTY;
       }
-
-      var data = SkinDataImpl.from(json);
-      var textures = new Property("textures", data.value(), data.signature());
-      return new PropertyMap(ImmutableMultimap.of("textures", textures));
-    } catch (RuntimeException malformed) {
-      return PropertyMap.EMPTY;
+      var text = field.getAsString();
+      if (text.isBlank() || text.indexOf('\0') >= 0) {
+        return PropertyMap.EMPTY;
+      }
     }
+
+    var textures =
+        new Property(
+            "textures", json.get("value").getAsString(), json.get("signature").getAsString());
+    return new PropertyMap(ImmutableMultimap.of("textures", textures));
   }
 }

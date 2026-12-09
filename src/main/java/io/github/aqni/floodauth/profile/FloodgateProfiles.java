@@ -76,22 +76,23 @@ public final class FloodgateProfiles {
                 })
                 .join()
             : null;
-    if (config.getPlayerLink().isRequireLink() && linked == null) {
+    if (linked != null) {
+      var profile = new GameProfile(linked.getJavaUniqueId(), linked.getJavaUsername());
+      return new ProfileResolution.Resolved(
+          profile.id().version() == 4 ? linkedProfile(profile) : profile);
+    }
+    if (config.getPlayerLink().isRequireLink()) {
       return linkRequired();
     }
 
     // Only naming/XUID projection is used; no handshake handler receives this data.
     var data = BedrockData.of("", gamertag, xuid.toString(), 0, "", 0, 0, "", null, false, -1, "");
-    var identity = new HandshakeDataImpl(null, true, data, config, linked, null);
-
-    var id = identity.getCorrectUniqueId();
-    var name = identity.getCorrectUsername();
-    if (linked == null) {
-      return new ProfileResolution.Resolved(
-          new GameProfile(id, name, FloodgateSkin.properties(xuid)));
-    }
-    var profile = new GameProfile(id, name);
-    return new ProfileResolution.Resolved(id.version() == 4 ? linkedProfile(profile) : profile);
+    var identity = new HandshakeDataImpl(null, true, data, config, null, null);
+    return new ProfileResolution.Resolved(
+        new GameProfile(
+            identity.getCorrectUniqueId(),
+            identity.getCorrectUsername(),
+            FloodgateSkin.properties(xuid)));
   }
 
   private static ProfileResolution.Rejected linkRequired() {
