@@ -2,7 +2,6 @@ package io.github.aqni.floodauth.gametest;
 
 import static io.github.aqni.floodauth.gametest.LinkApiFixture.LINKED;
 import static io.github.aqni.floodauth.gametest.LoginClient.click;
-import static io.github.aqni.floodauth.gametest.LoginClient.completeAuthorization;
 import static io.github.aqni.floodauth.gametest.LoginClient.connect;
 import static io.github.aqni.floodauth.gametest.LoginClient.disconnect;
 import static io.github.aqni.floodauth.gametest.LoginClient.handoff;
@@ -12,8 +11,6 @@ import static io.github.aqni.floodauth.gametest.LoginObservations.check;
 
 import java.util.Map;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
-import net.minecraft.client.gui.screens.DisconnectedScreen;
-import net.minecraft.client.gui.screens.dialog.DialogScreen;
 import net.minecraft.client.multiplayer.TransferState;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.server.players.PlayerList;
@@ -25,23 +22,13 @@ record HandoffScenarios(
   void replacePlayerAndReuseTicket(byte[] credential) {
     int deviceRequests = oauth.deviceCodeRequests();
     int identityRequests = links.requests.get();
-    long previousEvictions =
-        server.state().operations().stream().filter(o -> o.name().equals("evicted")).count();
-    // C1 is gone; the same credential independently authenticates another connection.
+    // The same credential independently authenticates another connection.
     try (var replacement = new LoginProbe(credential)) {
       replacement.awaitProfile(context);
       check(replacement.profile.equals(FINAL), "Replacement final Profile mismatch");
       check(replacement.compressed, "C2 bypassed normal compression negotiation");
-      context.waitForScreen(DisconnectedScreen.class);
+      waitForRejection(context, PlayerList.DUPLICATE_LOGIN_DISCONNECT_MESSAGE.getString());
       server.waitFor(context, s -> s.players().isEmpty());
-      check(
-          server.state().operations().stream().filter(o -> o.name().equals("evicted")).count()
-                  == previousEvictions + 1
-              && server
-                  .state()
-                  .operations()
-                  .contains(new LoginObservations.Operation("evicted", FINAL.id())),
-          "Online player was not evicted by vanilla duplicate login handling");
     }
     disconnect(context);
     server.waitFor(context, s -> s.players().isEmpty());
@@ -55,10 +42,10 @@ record HandoffScenarios(
             && LoginObservations.profiles.getLast().equals(FINAL),
         "Credential reuse lost the verified identity");
     check(
-        oauth.deviceCodeRequests() == deviceRequests
-            && links.requests.get() == identityRequests
-            && server.state().activeSessions() == 0,
+        oauth.deviceCodeRequests() == deviceRequests && links.requests.get() == identityRequests,
         "Independent C2 must reuse the cached identity without invoking C1 authentication");
+    server.waitFor(
+        context, s -> s.players().size() == 1 && FINAL.name().equals(s.players().get(FINAL.id())));
     disconnect(context);
     server.waitFor(context, s -> s.players().isEmpty());
   }
@@ -85,13 +72,11 @@ record HandoffScenarios(
   RegistryAccess enterWithLinkedAccount() {
     // Resolve the linked account inside the real authentication connection, not by seeding a
     // ticket.
-    links.linked();
-    server.invalidateXuidCache();
+    links.link(LinkApiFixture.LINKED_XUID, LINKED);
+    oauth.xboxUser(LinkApiFixture.LINKED_XUID);
     int beforeLinked = LoginObservations.profiles.size();
     int requestsBeforeLinked = links.requests.get();
     connect(context, null);
-    context.waitForScreen(DialogScreen.class);
-    completeAuthorization(context);
     context.waitFor(
         c -> c.level != null && c.player != null && c.player.getUUID().equals(LINKED.id()), 1200);
     check(
@@ -111,53 +96,44 @@ record HandoffScenarios(
     return registries;
   }
 
-  void refreshLinkOnRedemption() {
-    // Invalidating the cache refreshes linking without another OAuth flow.
-    byte[] reusable = server.ticket();
-    links.body = "{}";
-    server.invalidateXuidCache();
-    try (var unlinked = new LoginProbe(reusable)) {
-      unlinked.awaitProfile(context);
-      check(unlinked.profile.equals(FINAL), "C2 did not resolve the current unlinked profile");
-    }
-    links.linked();
-    server.invalidateXuidCache();
-    try (var relinked = new LoginProbe(reusable)) {
-      relinked.awaitProfile(context);
-      check(
-          relinked.profile.equals(LINKED), "Reused XUID ticket retained a stale identity snapshot");
+  void linkBeforeRedemption() {
+    long xuid = 44;
+    byte[] ticket = server.ticket(xuid);
+    links.link(xuid, LINKED);
+    try (var restored = new LoginProbe(ticket)) {
+      restored.awaitProfile(context);
+      check(restored.profile.equals(LINKED), "C2 ignored a link created after ticket issuance");
     }
   }
 
   void discardLateIdentity() {
     // Neither disconnect nor the C2 deadline may admit a late resolved profile.
     for (boolean expire : new boolean[] {false, true}) {
-      server.invalidateXuidCache();
-      links.pause();
+      long xuid = expire ? 46 : 45;
       int packetsBeforeCancel = LoginObservations.packets.size();
       int profilesBeforeCancel = LoginObservations.profiles.size();
       int operationsBeforeCancel = server.state().operations().size();
-      connect(context, new TransferState(handoff(server.ticket()), Map.of(), false));
-      context.waitFor(c -> links.requestStarted.getCount() == 0, 200);
-      server.waitFor(context, LoginObservations.ServerState::resolving);
-      if (expire) {
-        server.expireAuthentication();
-        context.waitForScreen(DisconnectedScreen.class);
-      } else {
-        context.runOnClient(c ->
-            check(click(c.gui.screen(), "Cancel"), "Missing ConnectScreen cancellation button"));
+      links.link(xuid, LINKED);
+      links.pause(xuid);
+      try {
+        connect(context, new TransferState(handoff(server.ticket(xuid)), Map.of(), false));
+        context.waitFor(c -> links.requestStarted.getCount() == 0, 200);
+        server.watchLookup();
+        if (expire) {
+          context.waitFor(c -> LoginObservations.disconnectReason != null, 1200);
+          check(
+              "FloodAuth: Connection timed out".equals(LoginObservations.disconnectReason),
+              "Unexpected Login disconnect: " + LoginObservations.disconnectReason);
+        } else {
+          context.runOnClient(c ->
+              check(click(c.gui.screen(), "Cancel"), "Missing ConnectScreen cancellation button"));
+        }
+        var closed = server.waitFor(context, state -> state.connections() == 0);
+        check(!closed.lookupReturned(), "Fixture released the identity before disconnect");
+      } finally {
+        links.release();
       }
-      var closed =
-          server.waitFor(context, state -> state.queryObsolete() && state.activeSessions() == 0);
-      if (expire) {
-        // The transfer screen can show the generic disconnect after the channel closes.
-        check(
-            "FloodAuth: Connection timed out".equals(closed.resolutionDisconnectReason()),
-            "Unexpected server disconnect reason: " + closed.resolutionDisconnectReason());
-      }
-      check(!closed.resolutionHandled(), "Identity lookup finished before the fixture released it");
-      links.release();
-      var handled = server.waitFor(context, LoginObservations.ServerState::resolutionHandled);
+      var handled = server.waitFor(context, LoginObservations.ServerState::lookupReturned);
       check(
           LoginObservations.packets.size() == packetsBeforeCancel
               && LoginObservations.profiles.size() == profilesBeforeCancel,
@@ -171,7 +147,7 @@ record HandoffScenarios(
 
   void verifyDuplicateAdmission(RegistryAccess registries) {
     // Snapshot came from the real public PlayerLink API, with a local synthetic linked account.
-    byte[] linkedCredential = server.ticket();
+    byte[] linkedCredential = server.ticket(LinkApiFixture.LINKED_XUID);
     try (var first = new LoginProbe(linkedCredential);
         var second = new LoginProbe(linkedCredential)) {
       context.waitFor(
@@ -213,11 +189,11 @@ record HandoffScenarios(
               .equals(PlayerList.DUPLICATE_LOGIN_DISCONNECT_MESSAGE.getString()),
           "Second Configuration failed for a reason other than vanilla duplicate UUID rejection");
       check(first.isAcceptingMessages(), "Vanilla rejected the first admitted connection");
+      var admitted = server.state();
       check(
-          server.state().players().size() == 1
-              && LINKED.name().equals(server.state().players().get(LINKED.id())),
+          admitted.players().size() == 1
+              && LINKED.name().equals(admitted.players().get(LINKED.id())),
           "Duplicate UUID entered the world");
-      server.waitFor(context, state -> state.activeSessions() == 0);
       LoggerFactory.getLogger("floodauth-test")
           .info(
               "Login regression verified vanilla replacement and duplicate Configuration rejection");

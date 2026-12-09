@@ -25,20 +25,16 @@ public final class LoginObservations {
   public static final GameProfile FINAL =
       new GameProfile(UUID.fromString("00000000-0000-0000-0000-00000000002a"), ".MockXbox");
 
+  public record TicketRequest(long xuid, String gamertag) {}
+
   public record Operation(String name, UUID uuid) {}
 
   public record ServerState(
       List<Operation> operations,
-      int activeSessions,
+      int loginQueries,
+      long connections,
       Map<UUID, String> players,
-      int authConnections,
-      boolean authenticationConfiguration,
-      boolean checking,
-      boolean checkingObsolete,
-      boolean resolving,
-      boolean queryObsolete,
-      boolean resolutionHandled,
-      String resolutionDisconnectReason,
+      boolean lookupReturned,
       boolean dedicated,
       boolean online,
       boolean transfers,
@@ -48,6 +44,7 @@ public final class LoginObservations {
   public static final List<GameProfile> profiles = new CopyOnWriteArrayList<>();
   public static final List<String> packets = new CopyOnWriteArrayList<>();
   public static volatile byte[] ticket;
+  public static volatile String disconnectReason;
 
   private LoginObservations() {}
 

@@ -1,6 +1,7 @@
 package io.github.aqni.floodauth.gametest.mixin;
 
 import io.github.aqni.floodauth.gametest.TestServerBootstrap;
+import net.fabricmc.fabric.api.networking.v1.context.PacketContextProvider;
 import net.minecraft.server.network.ServerLoginPacketListenerImpl;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
@@ -15,7 +16,10 @@ abstract class LoginAuthenticatorMixin {
 
   @Inject(method = "run", at = @At("RETURN"))
   private void finished(CallbackInfo ci) {
-    var finished = this$0.getPacketContext().get(TestServerBootstrap.AUTHENTICATOR_FINISHED);
+    var finished =
+        ((PacketContextProvider) this$0)
+            .getPacketContext()
+            .get(TestServerBootstrap.AUTHENTICATOR_FINISHED);
     if (finished != null) finished.run();
   }
 }

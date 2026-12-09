@@ -1,7 +1,6 @@
 package io.github.aqni.floodauth.gametest;
 
 import static io.github.aqni.floodauth.gametest.LoginObservations.check;
-import static io.github.aqni.floodauth.gametest.ServerLoginProbe.field;
 
 import com.google.gson.Gson;
 import com.sun.net.httpserver.HttpExchange;
@@ -9,7 +8,6 @@ import com.sun.net.httpserver.HttpServer;
 import io.github.aqni.floodauth.FloodAuthMod;
 import io.github.aqni.floodauth.auth.LoginTicket;
 import io.github.aqni.floodauth.auth.Xuid;
-import io.github.aqni.floodauth.protocol.LoginFlow;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -43,12 +41,8 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
               new com.mojang.authlib.properties.PropertyMap.Serializer())
           .create();
   private static final List<LoginObservations.Operation> OPERATIONS = new CopyOnWriteArrayList<>();
-  private static int nativeLoginTimeouts;
 
-  public static void observeNativeLoginTimeout() {
-    nativeLoginTimeouts++;
-  }
-
+  private int loginQueries;
   private final ServerLoginProbe login = new ServerLoginProbe();
 
   public static void recordOperation(String name, UUID uuid) {
@@ -61,28 +55,10 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
     String portFile = System.getProperty("floodauth.test.controlFile");
     if (portFile == null) return;
     net.fabricmc.fabric.api.networking.v1.ServerLoginConnectionEvents.QUERY_START.register(
-        (listener, server, sender, synchronizer) -> {
-          try {
-            var profile = (com.mojang.authlib.GameProfile) field(listener, "authenticatedProfile");
-            recordOperation("query", profile.id());
-          } catch (ReflectiveOperationException error) {
-            throw new AssertionError(error);
-          }
-        });
+        (listener, server, sender, synchronizer) -> loginQueries++);
     net.fabricmc.fabric.api.networking.v1.ServerConfigurationConnectionEvents.CONFIGURE.register(
-        (listener, server) -> {
-          check(
-              LoginFlow.get(listener) == null,
-              "Configuration retained LoginFlow after the early event");
-          recordOperation("configuration-event", listener.getOwner().id());
-        });
+        (listener, server) -> recordOperation("configuration-event", listener.getOwner().id()));
     ServerLifecycleEvents.SERVER_STARTED.register(server -> {
-      net.fabricmc.fabric.api.networking.v1.ServerLoginConnectionEvents.DISCONNECT.register(
-          (listener, owner) ->
-              owner.execute(() ->
-                  check(
-                      LoginFlow.get(listener) == null,
-                      "Disconnected Login retained its authentication flow")));
       var mod =
           FabricLoader.getInstance()
               .getEntrypointContainers("server", DedicatedServerModInitializer.class)
@@ -126,7 +102,7 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
           switch (exchange.getRequestURI().getPath()) {
             case "/state" ->
                 server
-                    .submit(() -> JSON.toJson(login.snapshot(server, OPERATIONS)))
+                    .submit(() -> JSON.toJson(login.snapshot(server, OPERATIONS, loginQueries)))
                     .get(5, TimeUnit.SECONDS);
             case "/profile" ->
                 JSON.toJson(
@@ -135,67 +111,45 @@ public final class TestServerBootstrap implements DedicatedServerModInitializer 
                         .profileResolver()
                         .fetchById(UUID.fromString(input))
                         .orElse(null));
-            case "/invalidate-xuid-cache" -> {
-              ((com.google.common.cache.Cache<?, ?>)
-                      field(server.services().profileResolver(), "floodauth$profileCacheByXuid"))
-                  .invalidateAll();
-              yield "";
-            }
-            case "/require-link" -> {
-              var linking =
-                  ((io.github.aqni.floodauth.mixin.FloodgateAccess)
-                          org.geysermc.floodgate.api.FloodgateApi.getInstance())
-                      .config()
-                      .getPlayerLink();
-              var required = linking.getClass().getDeclaredField("requireLink");
-              required.setAccessible(true);
-              required.setBoolean(linking, Boolean.parseBoolean(input));
-              ((com.google.common.cache.Cache<?, ?>)
-                      field(server.services().profileResolver(), "floodauth$profileCacheByXuid"))
-                  .invalidateAll();
-              yield "";
-            }
             case "/floodgate-player-count" ->
                 server
                     .submit(() ->
                         Integer.toString(
                             org.geysermc.floodgate.api.FloodgateApi.getInstance().getPlayerCount()))
                     .get(5, TimeUnit.SECONDS);
-            case "/native-login-timeouts" ->
-                server.submit(() -> Integer.toString(nativeLoginTimeouts)).get(5, TimeUnit.SECONDS);
-            case "/deliver-issued-after-expiry" -> {
+            case "/delay-result-delivery" -> {
               server
-                  .submit(() -> ServerLoginProbe.deliverIssuedAfterExpiry(server))
+                  .submit(() -> {
+                    try {
+                      TimeUnit.SECONDS.sleep(Integer.parseInt(input));
+                    } catch (InterruptedException error) {
+                      Thread.currentThread().interrupt();
+                      throw new AssertionError(error);
+                    }
+                  })
                   .get(10, TimeUnit.SECONDS);
               yield "";
             }
-            case "/expire-native-login" -> {
-              server
-                  .submit(() -> ServerLoginProbe.expireNativeLogin(server))
-                  .get(5, TimeUnit.SECONDS);
-              yield "";
-            }
-            case "/expire-authentication" -> {
-              server.submit(login::expireAuthentication).get(5, TimeUnit.SECONDS);
+            case "/watch-lookup" -> {
+              server.submit(() -> login.watchLookup(server)).get(5, TimeUnit.SECONDS);
               yield "";
             }
             case "/ticket" -> {
-              boolean named = !input.matches("[0-9]+");
-              long xuid = named ? LinkApiFixture.XUID : Long.parseLong(input);
-              check(
-                  xuid == LinkApiFixture.XUID || xuid >= 50 && xuid <= 57,
-                  "Unknown fixture identity");
+              var ticket = JSON.fromJson(input, LoginObservations.TicketRequest.class);
+              long xuid = ticket.xuid();
+              check(xuid >= 42 && xuid <= 57, "Unknown fixture identity");
               yield server
                   .submit(() -> {
                     var profile =
-                        new com.mojang.authlib.GameProfile(new UUID(0, xuid), ".MockXbox");
+                        new com.mojang.authlib.GameProfile(
+                            new UUID(0, xuid), "." + ticket.gamertag());
                     server
                         .getPlayerList()
                         .getWhiteList()
                         .add(new UserWhiteListEntry(new NameAndId(profile)));
                     try {
                       return Base64.getEncoder()
-                          .encodeToString(tickets.sign(new Xuid(xuid), named ? input : "MockXbox"));
+                          .encodeToString(tickets.sign(new Xuid(xuid), ticket.gamertag()));
                     } catch (java.security.GeneralSecurityException | java.io.IOException error) {
                       throw new java.util.concurrent.CompletionException(error);
                     }

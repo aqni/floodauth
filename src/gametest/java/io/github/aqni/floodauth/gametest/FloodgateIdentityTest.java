@@ -2,6 +2,8 @@ package io.github.aqni.floodauth.gametest;
 
 import static io.github.aqni.floodauth.gametest.LoginObservations.check;
 
+import com.mojang.authlib.GameProfile;
+import java.util.UUID;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 
 /**
@@ -10,17 +12,15 @@ import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 final class FloodgateIdentityTest {
   static void verify(
       ClientGameTestContext context, TestServer server, LinkApiFixture links, OAuthFixture oauth) {
-    links.body = "{}";
-    server.invalidateXuidCache();
     verifyInvalidTicket(context, links);
-    verifyLinkedProfileCache(context, server, links, oauth);
+    verifyLinkedProfilesAndRename(context, server, links, oauth);
     verifySharedSkinLookup(context, server, oauth);
+    verifyMalformedSkin(context, server, oauth.skins);
     verifySkinTimeout(context, server, oauth.skins);
-    verifyRequiredLink(context, server, links, oauth);
     check(server.floodgatePlayers() == 0, "Java identity lookup registered Floodgate players");
     org.slf4j.LoggerFactory.getLogger("floodauth-test")
         .info(
-            "Verified final XUID profile cache, stale linking until invalidation, concurrent loads and changed names");
+            "Verified linked profiles, changed gamertags, concurrent skin loads and skin fallbacks");
   }
 
   private static void verifyInvalidTicket(ClientGameTestContext context, LinkApiFixture links) {
@@ -33,62 +33,49 @@ final class FloodgateIdentityTest {
     }
   }
 
-  private static void verifyLinkedProfileCache(
+  private static void verifyLinkedProfilesAndRename(
       ClientGameTestContext context, TestServer server, LinkApiFixture links, OAuthFixture oauth) {
-    oauth.skins.response(LinkApiFixture.XUID, 200, SkinApiFixture.SKIN, false);
+    long fallbackXuid = 51;
+    long linkedXuid = 52;
+    oauth.skins.response(linkedXuid, 200, SkinApiFixture.SKIN, false);
     // Vanilla caches empty lookups too: use a distinct identity for the failure case.
-    links.linked(LinkApiFixture.FALLBACK);
+    links.link(fallbackXuid, LinkApiFixture.FALLBACK);
     oauth.appearanceFailure();
-    try (var fallback = new LoginProbe(server.ticket())) {
+    try (var fallback = new LoginProbe(server.ticket(fallbackXuid))) {
       fallback.awaitProfile(context);
       check(
           fallback.profile.equals(LinkApiFixture.FALLBACK),
           "Linked profile failure did not retain its base identity");
     }
-    links.linked();
     oauth.appearance(LinkApiFixture.LINKED, 0);
-    int linkedRequests = links.requests.get();
-    try (var cached = new LoginProbe(server.ticket())) {
-      cached.awaitProfile(context);
-      check(
-          cached.profile.equals(LinkApiFixture.FALLBACK) && links.requests.get() == linkedRequests,
-          "Cached final identity unexpectedly refreshed the linking state");
-    }
-    server.invalidateXuidCache();
-    int skinRequests = oauth.skins.requests(LinkApiFixture.XUID);
-    try (var linked = new LoginProbe(server.ticket())) {
+    links.link(linkedXuid, LinkApiFixture.LINKED);
+    int skinRequests = oauth.skins.requests(linkedXuid);
+    try (var linked = new LoginProbe(server.ticket(linkedXuid))) {
       linked.awaitProfile(context);
       check(
           linked.profile.equals(LinkApiFixture.LINKED),
           "Linked Java properties were not preserved");
       check(
-          oauth.skins.requests(LinkApiFixture.XUID) == skinRequests,
+          oauth.skins.requests(linkedXuid) == skinRequests,
           "Linked account queried a Bedrock skin");
     }
-    links.body = "{}";
-    linkedRequests = links.requests.get();
-    try (var cached = new LoginProbe(server.ticket())) {
-      cached.awaitProfile(context);
-      check(
-          cached.profile.equals(LinkApiFixture.LINKED) && links.requests.get() == linkedRequests,
-          "Cached linked identity changed before cache invalidation");
-    }
-    try (var renamed = new LoginProbe(server.ticket("RenamedXbox"))) {
+    links.unlink(linkedXuid);
+    try (var renamed = new LoginProbe(server.ticket(linkedXuid, "RenamedXbox"))) {
       renamed.awaitProfile(context);
       check(
-          renamed.profile.id().equals(LoginObservations.FINAL.id())
+          renamed.profile.id().equals(new UUID(0, linkedXuid))
               && renamed.profile.name().equals(".RenamedXbox")
               && renamed.profile.properties().equals(LoginObservations.PROPERTIES),
           "Cached Bedrock profile retained a stale name or linked identity");
       check(
-          oauth.skins.requests(LinkApiFixture.XUID) == skinRequests + 1,
+          oauth.skins.requests(linkedXuid) == skinRequests + 1,
           "A changed Gamertag did not load its own profile cache entry");
     }
   }
 
   private static void verifySharedSkinLookup(
       ClientGameTestContext context, TestServer server, OAuthFixture oauth) {
-    var bedrockId = new java.util.UUID(0, 50);
+    var bedrockId = new UUID(0, 50);
     oauth.appearanceFailure();
     check(server.profile(bedrockId) == null, "Expected a cached vanilla miss for the Bedrock UUID");
     var skin = oauth.skins.response(50, 200, SkinApiFixture.SKIN, true);
@@ -127,6 +114,22 @@ final class FloodgateIdentityTest {
     }
   }
 
+  private static void verifyMalformedSkin(
+      ClientGameTestContext context, TestServer server, SkinApiFixture skins) {
+    long xuid = 53;
+    skins.response(xuid, 200, "not-json", false);
+    byte[] ticket = server.ticket(xuid, "Long Gamer Tag12");
+    var expected = new GameProfile(new UUID(0, xuid), ".Long_Gamer_Tag1");
+    for (int i = 0; i < 2; i++) {
+      try (var login = new LoginProbe(ticket)) {
+        login.awaitProfile(context);
+        check(
+            login.profile.equals(expected), "Malformed skin lost the normalized Bedrock identity");
+      }
+    }
+    check(skins.requests(xuid) == 1, "Reusing the base profile retried the malformed skin");
+  }
+
   private static void verifySkinTimeout(
       ClientGameTestContext context, TestServer server, SkinApiFixture skins) {
     var timeout = skins.response(57, 200, SkinApiFixture.SKIN, true);
@@ -140,36 +143,50 @@ final class FloodgateIdentityTest {
     }
   }
 
-  private static void verifyRequiredLink(
-      ClientGameTestContext context, TestServer server, LinkApiFixture links, OAuthFixture oauth) {
-    server.requireLink(true);
-    try {
-      links.body = "{}";
-      int logStart = server.log().length();
-      try (var unlinked = new LoginProbe(server.ticket())) {
-        unlinked.awaitRejection(context);
-        String reason = unlinked.rejection.getString();
-        check(
-            unlinked.profile == null
-                && reason.contains("https://link.geysermc.org/")
-                && !reason.contains("floodgate.core.not_linked")
-                && !reason.contains("IllegalStateException"),
-            "Required link did not show Floodgate's translated binding instructions: " + reason);
-      }
-      String rejectionLog = server.log().substring(logStart);
+  static void verifyRequiredLink(
+      ClientGameTestContext context, TestServer server, LinkApiFixture links) {
+    byte[] ticket = server.ticket();
+    int logStart = server.log().length();
+    int requests = links.requests.get();
+    try (var unlinked = new LoginProbe(ticket)) {
+      unlinked.awaitRejection(context);
+      String reason = unlinked.rejection.getString();
       check(
-          !rejectionLog.contains("Login failed") && !rejectionLog.contains("\tat "),
-          "Required link was logged as an exception: " + rejectionLog);
-      links.linked();
-      oauth.appearance(LinkApiFixture.LINKED, 0);
-      try (var linked = new LoginProbe(server.ticket())) {
-        linked.awaitProfile(context);
-        check(
-            linked.profile.equals(LinkApiFixture.LINKED),
-            "A cached rejection blocked a newly linked player");
-      }
-    } finally {
-      server.requireLink(false);
+          unlinked.profile == null
+              && reason.contains("https://link.geysermc.org/")
+              && !reason.contains("floodgate.core.not_linked")
+              && !reason.contains("IllegalStateException"),
+          "Required link did not show Floodgate's translated binding instructions: " + reason);
     }
+    String rejectionLog = server.log().substring(logStart);
+    check(
+        !rejectionLog.contains("Login failed") && !rejectionLog.contains("\tat "),
+        "Required link was logged as an exception: " + rejectionLog);
+    check(
+        server.state().players().isEmpty() && links.requests.get() == requests + 1,
+        "Unlinked account bypassed the configured link requirement");
+    links.link(LinkApiFixture.XUID, LinkApiFixture.LINKED);
+    try {
+      LoginClient.connect(
+          context,
+          new net.minecraft.client.multiplayer.TransferState(
+              LoginClient.handoff(ticket), java.util.Map.of(), false));
+      context.waitFor(
+          c ->
+              c.level != null
+                  && c.player != null
+                  && c.player.getGameProfile().equals(LinkApiFixture.LINKED),
+          1200);
+      server.waitFor(
+          context,
+          s -> LinkApiFixture.LINKED.name().equals(s.players().get(LinkApiFixture.LINKED.id())));
+      check(
+          links.requests.get() == requests + 2,
+          "The rejected ticket did not retry the link lookup");
+    } finally {
+      LoginClient.disconnect(context);
+    }
+    org.slf4j.LoggerFactory.getLogger("floodauth-test")
+        .info("Verified required linking and admission with the original ticket");
   }
 }

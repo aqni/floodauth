@@ -32,13 +32,26 @@ final class TestServer implements AutoCloseable {
   private Process process;
   private URI control;
 
-  TestServer(
-      ClientGameTestContext context, OAuthFixture oauth, LinkApiFixture links, boolean online) {
+  enum Mode {
+    ONLINE,
+    OFFLINE,
+    REQUIRE_LINK
+  }
+
+  TestServer(ClientGameTestContext context, OAuthFixture oauth, LinkApiFixture links, Mode mode) {
+    boolean online = mode != Mode.OFFLINE;
     directory =
-        Path.of(online ? "dedicated-server-online" : "dedicated-server-offline").toAbsolutePath();
+        Path.of("dedicated-server-" + mode.name().toLowerCase(java.util.Locale.ROOT))
+            .toAbsolutePath();
     try {
       Files.createDirectories(directory);
       Files.createDirectories(directory.resolve("config"));
+      if (mode == Mode.REQUIRE_LINK) {
+        Path config = Files.createDirectories(directory.resolve("config/floodgate"));
+        try (var stream = TestServer.class.getResourceAsStream("/floodgate-require-link.yml")) {
+          Files.copy(java.util.Objects.requireNonNull(stream), config.resolve("config.yml"));
+        }
+      }
       // Exercise native profile discovery on every isolated run, without a previous run's name
       // cache.
       Files.deleteIfExists(directory.resolve("usercache.json"));
@@ -138,14 +151,6 @@ final class TestServer implements AutoCloseable {
     return JSON.fromJson(request("/profile", id.toString()), GameProfile.class);
   }
 
-  void invalidateXuidCache() {
-    request("/invalidate-xuid-cache", "");
-  }
-
-  void requireLink(boolean required) {
-    request("/require-link", Boolean.toString(required));
-  }
-
   String log() {
     try {
       return Files.readString(directory.resolve("server.log"));
@@ -159,11 +164,13 @@ final class TestServer implements AutoCloseable {
   }
 
   byte[] ticket(long xuid) {
-    return ticket(Long.toString(xuid));
+    return ticket(xuid, "MockXbox");
   }
 
-  byte[] ticket(String gamertagOrXuid) {
-    return Base64.getDecoder().decode(request("/ticket", gamertagOrXuid));
+  byte[] ticket(long xuid, String gamertag) {
+    return Base64.getDecoder()
+        .decode(
+            request("/ticket", JSON.toJson(new LoginObservations.TicketRequest(xuid, gamertag))));
   }
 
   com.google.gson.JsonObject inspectTicket(byte[] ticket) {
@@ -172,20 +179,12 @@ final class TestServer implements AutoCloseable {
         .getAsJsonObject();
   }
 
-  void expireAuthentication() {
-    request("/expire-authentication", "");
+  void watchLookup() {
+    request("/watch-lookup", "");
   }
 
-  void deliverIssuedAfterExpiry() {
-    request("/deliver-issued-after-expiry", "");
-  }
-
-  void expireNativeLogin() {
-    request("/expire-native-login", "");
-  }
-
-  int nativeLoginTimeouts() {
-    return Integer.parseInt(request("/native-login-timeouts", ""));
+  void delayResultDelivery(int grantLifetimeSeconds) {
+    request("/delay-result-delivery", Integer.toString(grantLifetimeSeconds));
   }
 
   LoginObservations.ServerState waitFor(

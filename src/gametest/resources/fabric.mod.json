@@ -6,7 +6,7 @@
   "environment": "*",
   "entrypoints": {
     "server": ["io.github.aqni.floodauth.gametest.TestServerBootstrap"],
-    "fabric-gametest": ["io.github.aqni.floodauth.gametest.FloodgateProfileGameTest"],
+    "fabric-gametest": ["io.github.aqni.floodauth.profile.FloodgateProfileGameTest"],
     "fabric-client-gametest": ["io.github.aqni.floodauth.gametest.AuthenticationTest"]
   },
   "mixins": [

@@ -4,13 +4,12 @@
 	"compatibilityLevel": "JAVA_25",
 	"mixins": [
 		"HandshakeListenerMixin",
-		"ConfigurationAccess",
-		"AuthorizationMixin",
+		"ConfigurationListenerMixin",
 		"LoginListenerMixin",
 		"LoginAuthenticatorMixin",
 		"FloodgateAccess",
 		"FloodgateModAccess",
-		"ProfileResolverMixin"
+		"MinecraftServerMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

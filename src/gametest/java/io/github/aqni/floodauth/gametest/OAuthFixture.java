@@ -10,10 +10,15 @@ public final class OAuthFixture implements AutoCloseable {
   public static final String CLIENT_ID = "12345678-1234-4234-8234-123456789abc";
   private static volatile String blockListUrl;
   final SkinApiFixture skins = new SkinApiFixture();
+  private final java.util.concurrent.atomic.AtomicInteger tokenRequests =
+      new java.util.concurrent.atomic.AtomicInteger();
   private final WireMockServer server =
       new WireMockServer(WireMockConfiguration.options().bindAddress("127.0.0.1").dynamicPort());
 
   public OAuthFixture() {
+    server.addMockServiceRequestListener((request, response) -> {
+      if (request.getUrl().equals("/oauth20_token.srf")) tokenRequests.incrementAndGet();
+    });
     server.start();
     server.stubFor(get("/blockedservers").willReturn(ok("")));
     blockListUrl = server.baseUrl() + "/blockedservers";
@@ -33,27 +38,34 @@ public final class OAuthFixture implements AutoCloseable {
     deviceCodeLifetime(600);
     tokenError("authorization_pending");
     server.stubFor(
-        post("/user")
+        post("/user/authenticate")
             .withRequestBody(
                 matchingJsonPath("$.Properties.RpsTicket", equalTo("d=test-access-token")))
-            .willReturn(okJson("{\"Token\":\"test-user-token\"}")));
+            .willReturn(
+                okJson(
+                    "{\"NotAfter\":\"2099-01-01T00:00:00Z\",\"DisplayClaims\":{\"xui\":[{\"uhs\":\"999\"}]},\"Token\":\"test-user-token\"}")));
     server.stubFor(
-        post("/xsts")
+        post("/xsts/authorize")
             .withRequestBody(
                 matchingJsonPath("$.Properties.UserTokens[0]", equalTo("test-user-token")))
             .willReturn(
                 okJson(
                     """
-                    {"Token":"test-xsts-token","DisplayClaims":{"xui":[{"uhs":"999","xid":"42"}]}}
+                    {"NotAfter":"2099-01-01T00:00:00Z","Token":"test-xsts-token","DisplayClaims":{"xui":[{"uhs":"999"}]}}
                     """)));
+    xboxUser(LinkApiFixture.XUID);
+  }
+
+  void xboxUser(long xuid) {
     server.stubFor(
-        get("/profile")
+        get("/users/me/profile/settings?settings=Gamertag")
             .withHeader("Authorization", equalTo("XBL3.0 x=999;test-xsts-token"))
             .willReturn(
                 okJson(
                     """
-                    {"profileUsers":[{"id":"42","settings":[{"id":"Gamertag","value":"MockXbox"}]}]}
-                    """)));
+                    {"profileUsers":[{"id":"%d","settings":[{"id":"Gamertag","value":"MockXbox"}]}]}
+                    """
+                        .formatted(xuid))));
   }
 
   public String baseUrl() {
@@ -91,16 +103,20 @@ public final class OAuthFixture implements AutoCloseable {
   }
 
   void deviceCodeLifetime(int seconds) {
+    deviceCodeLifetime(seconds, 1);
+  }
+
+  void deviceCodeLifetime(int seconds, int interval) {
     server.stubFor(
-        post("/devicecode")
+        post("/oauth20_connect.srf")
             .withRequestBody(containing("scope=XboxLive.signin"))
             .willReturn(
                 okJson(
                     """
                     {"device_code":"test-device-secret","user_code":"TEST1234",
-                     "verification_uri":"https://microsoft.com/devicelogin","expires_in":%d,"interval":1}
+                     "verification_uri":"https://microsoft.com/devicelogin","expires_in":%d,"interval":%d}
                     """
-                        .formatted(seconds))));
+                        .formatted(seconds, interval))));
   }
 
   void joinJava(String digest) {
@@ -135,17 +151,20 @@ public final class OAuthFixture implements AutoCloseable {
   }
 
   void tokenUnavailable() {
-    server.stubFor(post("/token").willReturn(aResponse().withStatus(503)));
+    server.stubFor(post("/oauth20_token.srf").willReturn(aResponse().withStatus(503)));
   }
 
   public void tokenError(String error) {
     server.stubFor(
-        post("/token")
+        post("/oauth20_token.srf")
             .willReturn(
                 aResponse()
                     .withStatus(400)
                     .withHeader("Content-Type", "application/json")
-                    .withBody("{\"error\":\"" + error + "\"}")));
+                    .withBody(
+                        "{\"error\":\""
+                            + error
+                            + "\",\"error_description\":\"Fixture authorization error\"}")));
   }
 
   public void authorize() {
@@ -154,27 +173,29 @@ public final class OAuthFixture implements AutoCloseable {
 
   public void authorize(int delayMs) {
     server.stubFor(
-        post("/token")
+        post("/oauth20_token.srf")
             .withRequestBody(containing("grant_type="))
             .withRequestBody(containing("device_code=test-device-secret"))
             .willReturn(
                 okJson(
                         """
-                        {"token_type":"Bearer","access_token":"test-access-token","scope":"XboxLive.signin"}
+                        {"expires_in":3600,"token_type":"Bearer","access_token":"test-access-token","scope":"XboxLive.signin"}
                         """)
                     .withFixedDelay(delayMs)));
   }
 
   public int tokenRequests() {
-    return server.findAll(postRequestedFor(urlEqualTo("/token"))).size();
+    return tokenRequests.get();
   }
 
   public int deviceCodeRequests() {
-    return server.findAll(postRequestedFor(urlEqualTo("/devicecode"))).size();
+    return server.findAll(postRequestedFor(urlEqualTo("/oauth20_connect.srf"))).size();
   }
 
   public int profileRequests() {
-    return server.findAll(getRequestedFor(urlEqualTo("/profile"))).size();
+    return server
+        .findAll(getRequestedFor(urlEqualTo("/users/me/profile/settings?settings=Gamertag")))
+        .size();
   }
 
   @Override
