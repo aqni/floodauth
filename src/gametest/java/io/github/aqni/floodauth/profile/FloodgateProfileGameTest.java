@@ -23,7 +23,8 @@ public final class FloodgateProfileGameTest {
           new GameProfile(LinkApiFixture.LINKED.id(), LinkApiFixture.LINKED.name()));
 
   @GameTest
-  public void serversCacheBindingsIndependently(GameTestHelper context) throws IOException {
+  public void serversCacheBindingsIndependentlyAndRefreshAfterIdleExpiry(GameTestHelper context)
+      throws IOException {
     var xuid = new Xuid(54);
     var other = context.getLevel().getServer();
     var directory = Files.createTempDirectory("floodauth-profile-test-");
@@ -60,14 +61,14 @@ public final class FloodgateProfileGameTest {
             "other server's cached identity");
         context.assertValueEqual(links.requests.get(), 2, "one link lookup per server");
       });
+      idleExpiryRefreshesLinkedIdentity(context);
     } finally {
       FileUtils.deleteDirectory(directory.toFile());
     }
     context.succeed();
   }
 
-  @GameTest
-  public void idleExpiryRefreshesLinkedIdentity(GameTestHelper context) {
+  private static void idleExpiryRefreshesLinkedIdentity(GameTestHelper context) {
     class Clock extends Ticker {
       long nanos;
 
@@ -101,6 +102,5 @@ public final class FloodgateProfileGameTest {
           profiles.get("ExpiryProbe", xuid), UPDATED, "cached refreshed identity");
       context.assertValueEqual(links.requests.get(), 2, "one new link request at idle expiry");
     });
-    context.succeed();
   }
 }
