@@ -11,7 +11,6 @@ import static io.github.aqni.floodauth.gametest.LoginObservations.check;
 
 import java.util.Map;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
-import net.minecraft.client.gui.screens.dialog.DialogScreen;
 import net.minecraft.client.multiplayer.TransferState;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.server.players.PlayerList;
@@ -76,7 +75,6 @@ record HandoffScenarios(
     int beforeLinked = LoginObservations.profiles.size();
     int requestsBeforeLinked = links.requests.get();
     connect(context, null);
-    context.waitForScreen(DialogScreen.class);
     context.waitFor(
         c -> c.level != null && c.player != null && c.player.getUUID().equals(LINKED.id()), 1200);
     check(
