@@ -9,6 +9,7 @@
 		"LoginAuthenticatorMixin",
 		"FloodgateAccess",
 		"FloodgateModAccess",
+		"FloodgateChannelInitializerMixin",
 		"MinecraftServerMixin"
 	],
 	"injectors": {
