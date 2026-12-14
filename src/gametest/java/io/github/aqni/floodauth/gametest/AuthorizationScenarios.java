@@ -1,12 +1,8 @@
 package io.github.aqni.floodauth.gametest;
 
 import static io.github.aqni.floodauth.gametest.LoginClient.click;
-import static io.github.aqni.floodauth.gametest.LoginClient.clickDialog;
-import static io.github.aqni.floodauth.gametest.LoginClient.completeAuthorization;
 import static io.github.aqni.floodauth.gametest.LoginClient.connect;
-import static io.github.aqni.floodauth.gametest.LoginClient.verifyDialogActions;
-import static io.github.aqni.floodauth.gametest.LoginClient.verifyDialogText;
-import static io.github.aqni.floodauth.gametest.LoginClient.waitForCheckInterval;
+import static io.github.aqni.floodauth.gametest.LoginClient.verifySignInDialog;
 import static io.github.aqni.floodauth.gametest.LoginClient.waitForRejection;
 import static io.github.aqni.floodauth.gametest.LoginObservations.FINAL;
 import static io.github.aqni.floodauth.gametest.LoginObservations.check;
@@ -26,9 +22,8 @@ record AuthorizationScenarios(
 
   GameProfile openDialog() {
     connect(context, null);
-    verifyDialogText(context, "Enter the code online, then continue.");
+    verifySignInDialog(context);
     oauth.verifyBlockListRequest();
-    verifyDialogActions(context);
     check(LoginObservations.profiles.size() == 1, "Expected first LoginFinished");
     GameProfile temporary = LoginObservations.profiles.getFirst();
     context.runOnClient(c ->
@@ -36,7 +31,9 @@ record AuthorizationScenarios(
             temporary.equals(UUIDUtil.createOfflineProfile(c.getUser().getName())),
             "Authentication Profile must use the vanilla offline username and UUID"));
     check(!temporary.id().equals(FINAL.id()), "First connection used final identity");
-    check(server.state().operations().isEmpty(), "Authentication entered player preparation");
+    check(
+        server.state().operations().isEmpty() && server.state().loginQueries() == 0,
+        "C1 entered normal Login queries or player preparation");
     check(server.state().players().isEmpty(), "Authentication connection became a player");
     return temporary;
   }
@@ -59,7 +56,7 @@ record AuthorizationScenarios(
       check(
           !first.compressed && !second.compressed,
           "C1 unexpectedly entered normal compression negotiation");
-      server.waitFor(context, s -> s.authConnections() == 3);
+      server.waitFor(context, s -> s.connections() == 3);
       check(
           server.state().operations().isEmpty()
               && first.isAcceptingMessages()
@@ -69,7 +66,7 @@ record AuthorizationScenarios(
     try (var early = new LoginProbe("EarlyFinishProbe")) {
       early.awaitProfile(context);
       early.configure();
-      early.await(context, () -> early.checkAction != null);
+      early.await(context, () -> early.cancelAction != null);
       early.finishConfigurationEarly();
       early.awaitRejection(context);
       check(
@@ -80,8 +77,7 @@ record AuthorizationScenarios(
       try (var invalid = new LoginProbe(withPayload ? "BadPayload" : "BadAction")) {
         invalid.awaitProfile(context);
         invalid.configure();
-        invalid.await(context, () -> invalid.checkAction != null);
-        int tokenRequests = oauth.tokenRequests();
+        invalid.await(context, () -> invalid.cancelAction != null);
         invalid.invalidAuthorizationAction(withPayload);
         invalid.awaitRejection(context);
         String expected =
@@ -89,9 +85,7 @@ record AuthorizationScenarios(
         String reason = invalid.rejection.getString();
         check(reason.contains(expected), "Expected '" + expected + "', received '" + reason + "'");
         check(
-            oauth.tokenRequests() == tokenRequests
-                && invalid.transfer == null
-                && server.state().operations().isEmpty(),
+            invalid.transfer == null && server.state().operations().isEmpty(),
             "Malformed authorization action reached authentication or admission");
       }
     }
@@ -99,20 +93,14 @@ record AuthorizationScenarios(
 
   byte[] authorizeAndEnterWorld(GameProfile temporary) {
     int requestsBeforeLogin = links.requests.get();
-    waitForCheckInterval(context);
-    check(oauth.tokenRequests() == 0, "Device Code polled without a user action");
-    clickDialog(context, "Continue");
-    verifyDialogText(context, "Finish signing in, then try again.");
-    check(oauth.tokenRequests() == 1, "Manual check did not send exactly one token request");
+    int before = oauth.tokenRequests();
+    int queries = server.state().loginQueries();
+    context.waitFor(c -> oauth.tokenRequests() > before, 200);
     check(links.requests.get() == requestsBeforeLogin, "Pending OAuth queried Floodgate");
     check(
         server.state().operations().isEmpty() && LoginObservations.packets.isEmpty(),
         "Pending OAuth issued a handoff or prepared a player");
-    clickDialog(context, "Continue");
-    verifyDialogText(context, "Try again in a moment.");
-    check(oauth.tokenRequests() == 1, "Cooldown did not suppress the repeated check");
     oauth.authorize();
-    completeAuthorization(context);
     context.waitFor(
         c -> c.level != null && c.player != null && c.player.getUUID().equals(FINAL.id()), 1200);
     check(
@@ -121,40 +109,31 @@ record AuthorizationScenarios(
     check(
         LoginObservations.packets.equals(List.of("cookie", "transfer")),
         "StoreCookie must precede exactly one self Transfer");
-    server.waitFor(context, state -> state.activeSessions() == 0);
     check(
         links.requests.get() == requestsBeforeLogin + 1,
         "Floodgate must resolve identity once after C2 verification");
+    check(LoginObservations.ticket != null, "Client did not receive a handoff ticket");
+    var admitted =
+        server.waitFor(
+            context,
+            s -> s.players().size() == 1 && FINAL.name().equals(s.players().get(FINAL.id())));
     check(
-        LoginObservations.ticket != null
-            && LoginObservations.ticket.length > 64
-            && LoginObservations.ticket.length < 5120,
-        "Expected a bounded self-contained signed credential");
-    check(
-        server.state().operations().stream().noneMatch(o -> o.uuid().equals(temporary.id())),
+        admitted.operations().stream().noneMatch(o -> o.uuid().equals(temporary.id())),
         "Temporary identity reached player preparation");
-    for (String operation :
-        List.of(
-            "verification",
-            "query",
-            "admission",
-            "eviction",
-            "data",
-            "configuration-event",
-            "configuration")) {
-      check(
-          server
-              .state()
-              .operations()
-              .contains(new LoginObservations.Operation(operation, FINAL.id())),
-          "Missing final operation: " + operation);
-    }
+    check(
+        admitted.operations().stream().noneMatch(o -> o.name().equals("off-thread login")),
+        "Xbox profile verification or LoginFinished ran outside the server thread");
+    check(
+        admitted.loginQueries() == queries + 1, "C2 did not run the normal Login query event once");
+    check(
+        admitted
+            .operations()
+            .contains(new LoginObservations.Operation("configuration-event", FINAL.id())),
+        "Configuration event did not receive the final profile");
     context.runOnClient(c -> {
       check(c.player.getUUID().equals(FINAL.id()), "Client entity UUID mismatch");
       check(c.player.getGameProfile().equals(FINAL), "Client GameProfile mismatch");
     });
-    server.waitFor(
-        context, s -> s.players().size() == 1 && FINAL.name().equals(s.players().get(FINAL.id())));
     byte[] credential = LoginObservations.ticket.clone();
     var signedIdentity = server.inspectTicket(credential);
     check(
@@ -164,28 +143,40 @@ record AuthorizationScenarios(
     return credential;
   }
 
+  private void awaitAuthorizationRejection(String reason) {
+    context.waitFor(c -> LoginObservations.disconnectReason != null, 200);
+    check(
+        ("FloodAuth: " + reason).equals(LoginObservations.disconnectReason),
+        "Unexpected Configuration disconnect: " + LoginObservations.disconnectReason);
+    context.runOnClient(c -> {
+      if (c.gui.screen() instanceof DialogScreen<?> dialog)
+        dialog.keyPressed(new KeyEvent(InputConstants.KEY_ESCAPE, 0, 0));
+    });
+    waitForRejection(context, reason);
+    server.waitFor(context, state -> state.connections() == 0);
+  }
+
   void verifyDenialAndCancellation() {
     int operations = server.state().operations().size();
     int packetsBeforeErrors = LoginObservations.packets.size();
+    oauth.tokenError("authorization_pending");
     connect(context, null);
     context.waitForScreen(DialogScreen.class);
     context.runOnClient(
         c -> c.gui.screen().keyPressed(new KeyEvent(InputConstants.KEY_ESCAPE, 0, 0)));
-    waitForRejection(context, "Authentication cancelled");
+    awaitAuthorizationRejection("Authentication cancelled");
 
     oauth.tokenUnavailable();
+    int beforeUnavailable = oauth.tokenRequests();
     connect(context, null);
-    context.waitForScreen(DialogScreen.class);
-    completeAuthorization(context);
-    verifyDialogText(context, "Service unavailable. Try again later.");
-    clickDialog(context, "Cancel");
-    waitForRejection(context, "Authentication cancelled");
+    awaitAuthorizationRejection("Authentication service unavailable");
+    check(
+        oauth.tokenRequests() == beforeUnavailable + 1,
+        "Service failure did not end token polling");
 
     oauth.tokenError("authorization_declined");
     connect(context, null);
-    context.waitForScreen(DialogScreen.class);
-    completeAuthorization(context);
-    waitForRejection(context, "Authorization declined");
+    awaitAuthorizationRejection("Authorization declined");
     check(
         server.state().operations().size() == operations,
         "Declined authorization prepared a player");
@@ -193,44 +184,45 @@ record AuthorizationScenarios(
 
     // HTTP remains pending while the server handles cancellation on its normal thread.
     oauth.authorize(1500);
+    int tokenRequestsBeforeCancel = oauth.tokenRequests();
     int profileRequestsBeforeCancel = oauth.profileRequests();
     int linksBeforeOAuthCancel = links.requests.get();
     connect(context, null);
     context.waitForScreen(DialogScreen.class);
-    completeAuthorization(context);
-    server.waitFor(context, LoginObservations.ServerState::checking);
+    context.waitFor(c -> oauth.tokenRequests() > tokenRequestsBeforeCancel, 200);
     context.runOnClient(
         c -> check(click(c.gui.screen(), "Cancel"), "Missing HTTP cancellation button"));
-    server.waitFor(context, LoginObservations.ServerState::checkingObsolete);
+    awaitAuthorizationRejection("Authentication cancelled");
+
+    int tokenRequestsBeforeDisconnect = oauth.tokenRequests();
+    try (var dropped = new LoginProbe("DroppedLogin")) {
+      dropped.awaitProfile(context);
+      dropped.configure();
+      dropped.await(context, () -> oauth.tokenRequests() > tokenRequestsBeforeDisconnect);
+    } // Drop the connection during HTTP without sending the dialog's Cancel action.
+    server.waitFor(context, state -> state.connections() == 0);
     long afterDelayedReply = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1800);
     context.waitFor(c -> System.nanoTime() - afterDelayedReply >= 0, 200);
     check(
         oauth.profileRequests() == profileRequestsBeforeCancel
             && links.requests.get() == linksBeforeOAuthCancel
             && LoginObservations.packets.size() == packetsBeforeErrors,
-        "Cancelled OAuth continued the identity chain or issued a handoff");
+        "Cancelled or disconnected OAuth continued the identity chain or issued a handoff");
     oauth.authorize();
     LoggerFactory.getLogger("floodauth-test")
-        .info("Device Code verified manual checks and HTTP cancellation");
+        .info("Device Code verified automatic polling and HTTP cancellation");
   }
 
   void verifyDeviceCodeExpiry() {
     int packetsBeforeErrors = LoginObservations.packets.size();
     int checksBeforeExpiry = oauth.tokenRequests();
-    oauth.deviceCodeLifetime(3);
+    oauth.deviceCodeLifetime(3, 5);
+    oauth.tokenError("authorization_pending");
     try {
       connect(context, null);
-      context.waitForScreen(DialogScreen.class);
-      server.waitFor(context, LoginObservations.ServerState::authenticationConfiguration);
-      long promptShown = System.nanoTime();
-      check(server.state().activeSessions() == 1, "Idle authorization did not hold its slot");
-      // No clicks: the native connection must end when Microsoft's expires_in elapses.
-      waitForRejection(context, "Device code expired");
-      server.waitFor(context, state -> state.activeSessions() == 0);
-      check(
-          System.nanoTime() - promptShown < TimeUnit.SECONDS.toNanos(6),
-          "Idle authorization did not follow the three-second provider lifetime");
-      check(oauth.tokenRequests() == checksBeforeExpiry, "Idle expiry polled Microsoft");
+      // The SDK checks immediately, then waits beyond the grant lifetime.
+      awaitAuthorizationRejection("Device code expired");
+      check(oauth.tokenRequests() == checksBeforeExpiry + 1, "Expired grant continued polling");
     } finally {
       oauth.deviceCodeLifetime(600);
     }
@@ -243,11 +235,8 @@ record AuthorizationScenarios(
     try (var delayed = new LoginProbe("DelayedIssued")) {
       delayed.awaitProfile(context);
       delayed.configure();
-      delayed.await(context, () -> delayed.checkAction != null);
-      waitForCheckInterval(context);
-      delayed.checkAuthorization();
-      server.waitFor(context, LoginObservations.ServerState::checking);
-      server.deliverIssuedAfterExpiry();
+      delayed.await(context, () -> delayed.cancelAction != null);
+      server.delayResultDelivery(5);
       delayed.await(context, () -> delayed.transfer != null || delayed.rejection != null);
       check(
           delayed.transfer != null, "Issued identity was rechecked after successful authorization");
@@ -265,33 +254,32 @@ record AuthorizationScenarios(
   void verifyTransferAddress() {
     // Physical TCP connects to 25566. The handshake advertises another public entry port.
     int beforeAddressProbe = server.state().operations().size();
+    int beforeC1Links = links.requests.get();
+    int beforeAddressPoll = oauth.tokenRequests();
     try (var address = LoginProbe.advertisedAddress("LOCALHOST", 41234)) {
       address.awaitProfile(context);
       address.configure();
-      address.await(context, () -> address.checkAction != null);
-      waitForCheckInterval(context);
-      int beforeDuplicateChecks = oauth.tokenRequests();
-      int beforeC1Links = links.requests.get();
-      address.checkAuthorization();
-      address.checkAuthorization();
       address.await(context, () -> address.transfer != null);
       check(
-          oauth.tokenRequests() == beforeDuplicateChecks + 1,
-          "Repeated checks started overlapping authorization operations");
+          oauth.tokenRequests() == beforeAddressPoll + 1,
+          "Expected exactly one automatic token request for the successful grant");
       check(
           links.requests.get() == beforeC1Links,
           "C1 resolved identity before issuing its XUID ticket");
       check(
           address.transfer.host().equals("LOCALHOST") && address.transfer.port() == 41234,
           "Transfer replaced the advertised handshake host or port with server settings");
-      server.waitFor(context, state -> state.activeSessions() == 0);
-      check(
-          address.isAcceptingMessages(),
-          "C1 must release its slot after signing without waiting for transport teardown");
       check(
           server.state().operations().size() == beforeAddressProbe,
           "Authentication address probe entered ordinary player preparation");
+      // The client can redeem the ticket before the old socket is closed.
+      try (var restored = new LoginProbe(address.issuedTicket)) {
+        restored.awaitProfile(context);
+        check(
+            restored.profile.equals(FINAL) && address.isAcceptingMessages(),
+            "Could not redeem the transfer ticket with C1 still connected");
+      }
     }
-    server.waitFor(context, state -> state.activeSessions() == 0);
+    server.waitFor(context, state -> state.connections() == 0);
   }
 }

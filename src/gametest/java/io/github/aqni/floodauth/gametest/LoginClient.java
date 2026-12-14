@@ -4,7 +4,6 @@ import static io.github.aqni.floodauth.gametest.LoginObservations.check;
 
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.TimeUnit;
 import net.fabricmc.fabric.api.client.gametest.v1.context.ClientGameTestContext;
 import net.minecraft.client.gui.components.AbstractButton;
 import net.minecraft.client.gui.components.AbstractStringWidget;
@@ -26,25 +25,19 @@ import net.minecraft.network.chat.Component;
 final class LoginClient {
   private LoginClient() {}
 
-  static void verifyDialogText(ClientGameTestContext context, String status) {
-    context.waitForScreen(DialogScreen.class);
+  static void verifySignInDialog(ClientGameTestContext context) {
+    context.waitFor(
+        c -> c.gui.screen() instanceof DialogScreen<?> && findBody(c.gui.screen()) != null);
     context.runOnClient(c -> {
-      var body = findBody(c.gui.screen());
+      var original = c.gui.screen();
+      var body = findBody(original);
       check(body != null, "Missing sign-in instructions");
       String text = body.getString();
       int code = text.indexOf("TEST1234");
       int url = text.indexOf("https://microsoft.com/devicelogin");
       check(
-          code >= 0 && url > code && text.endsWith(status),
+          code >= 0 && url > code && text.contains("join automatically"),
           "Unexpected sign-in instructions: " + text);
-    });
-  }
-
-  static void verifyDialogActions(ClientGameTestContext context) {
-    context.waitTicks(10);
-    context.runOnClient(c -> {
-      var original = c.gui.screen();
-      var body = findBody(original);
       var link = findAction(body, ClickEvent.OpenUrl.class);
       check(
           link != null && link.uri().toString().equals("https://microsoft.com/devicelogin"),
@@ -76,6 +69,7 @@ final class LoginClient {
   }
 
   static void connect(ClientGameTestContext context, TransferState state) {
+    LoginObservations.disconnectReason = null;
     String address = "localhost:25566";
     context.runOnClient(c ->
         ConnectScreen.startConnecting(
@@ -91,32 +85,12 @@ final class LoginClient {
     return Map.of(LoginObservations.METHOD, new byte[] {1}, LoginObservations.COOKIE, ticket);
   }
 
-  static void completeAuthorization(ClientGameTestContext context) {
-    waitForCheckInterval(context);
-    clickDialog(context, "Continue");
-  }
-
-  static void waitForCheckInterval(ClientGameTestContext context) {
-    long ready = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1100);
-    context.waitFor(c -> System.nanoTime() - ready >= 0, 200);
-  }
-
   static void waitForRejection(ClientGameTestContext context, String reason) {
     context.waitForScreen(DisconnectedScreen.class);
     context.runOnClient(c ->
         check(
             c.gui.screen().getNarrationMessage().getString().contains(reason),
             "Unexpected disconnect reason: " + c.gui.screen().getNarrationMessage().getString()));
-  }
-
-  static void clickDialog(ClientGameTestContext context, String label) {
-    var original =
-        context.computeOnClient(c -> {
-          var screen = c.gui.screen();
-          check(click(screen, label), "Missing Dialog button: " + label);
-          return screen;
-        });
-    context.waitFor(c -> c.gui.screen() != original, 200);
   }
 
   private static <T extends ClickEvent> T findAction(Component message, Class<T> type) {

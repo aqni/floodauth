@@ -17,14 +17,19 @@ public final class AuthenticationTest implements FabricClientGameTest {
     check(
         !FabricLoader.getInstance().isModLoaded("floodauth"),
         "Server-only FloodAuth loaded on the test client");
-    for (boolean online : new boolean[] {true, false}) runMode(context, online);
+    for (var mode : TestServer.Mode.values()) runMode(context, mode);
   }
 
-  private void runMode(ClientGameTestContext context, boolean online) {
+  private void runMode(ClientGameTestContext context, TestServer.Mode mode) {
+    boolean online = mode != TestServer.Mode.OFFLINE;
     LoginObservations.reset();
     try (var oauth = new OAuthFixture();
         var links = new LinkApiFixture();
-        var server = new TestServer(context, oauth, links, online)) {
+        var server = new TestServer(context, oauth, links, mode)) {
+      if (mode == TestServer.Mode.REQUIRE_LINK) {
+        FloodgateIdentityTest.verifyRequiredLink(context, server, links);
+        return;
+      }
       var routing = new LoginRoutingScenarios(context, server, oauth, online);
       var authorization = new AuthorizationScenarios(context, server, oauth, links);
       var handoff = new HandoffScenarios(context, server, oauth, links);
@@ -44,14 +49,14 @@ public final class AuthenticationTest implements FabricClientGameTest {
           authorization.verifyDeviceCodeExpiry();
 
           RegistryAccess registries = handoff.enterWithLinkedAccount();
-          handoff.refreshLinkOnRedemption();
+          handoff.linkBeforeRedemption();
           handoff.discardLateIdentity();
           handoff.verifyDuplicateAdmission(registries);
           server.verifyPlayerFiles(temporary.id());
           check(
               oauth.sessionChecks() == sessionChecks,
               "Xbox authentication or C2 invoked Mojang session authentication");
-          routing.verifyJavaAccount(links, registries);
+          routing.verifyJavaAccount(registries);
           routing.verifyCookieRouting();
           routing.verifyConcurrentAuthentication();
           authorization.verifyTransferAddress();
@@ -59,7 +64,7 @@ public final class AuthenticationTest implements FabricClientGameTest {
         } else {
           oauth.authorize();
           RegistryAccess registries = handoff.enterWithLinkedAccount();
-          routing.verifyJavaAccount(links, registries);
+          routing.verifyJavaAccount(registries);
           routing.verifyConcurrentAuthentication();
           check(
               oauth.javaLookups() == 0 && oauth.sessionChecks() == 0,

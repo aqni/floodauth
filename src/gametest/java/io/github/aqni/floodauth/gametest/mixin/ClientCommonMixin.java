@@ -2,6 +2,7 @@ package io.github.aqni.floodauth.gametest.mixin;
 
 import io.github.aqni.floodauth.gametest.LoginObservations;
 import net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl;
+import net.minecraft.network.protocol.common.ClientboundDisconnectPacket;
 import net.minecraft.network.protocol.common.ClientboundStoreCookiePacket;
 import net.minecraft.network.protocol.common.ClientboundTransferPacket;
 import org.spongepowered.asm.mixin.Mixin;
@@ -11,6 +12,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(ClientCommonPacketListenerImpl.class)
 abstract class ClientCommonMixin {
+  @Inject(method = "handleDisconnect", at = @At("TAIL"))
+  private void disconnected(ClientboundDisconnectPacket packet, CallbackInfo ci) {
+    LoginObservations.disconnectReason = packet.reason().getString();
+  }
+
   @Inject(method = "handleStoreCookie", at = @At("TAIL"))
   private void cookie(ClientboundStoreCookiePacket packet, CallbackInfo ci) {
     if (packet.key().equals(LoginObservations.COOKIE)) {

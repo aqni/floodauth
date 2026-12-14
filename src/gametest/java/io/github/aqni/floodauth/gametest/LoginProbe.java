@@ -55,7 +55,7 @@ import net.minecraft.network.protocol.login.ServerboundHelloPacket;
 import net.minecraft.network.protocol.login.ServerboundKeyPacket;
 import net.minecraft.network.protocol.login.ServerboundLoginAcknowledgedPacket;
 import net.minecraft.resources.Identifier;
-import net.minecraft.server.dialog.ConfirmationDialog;
+import net.minecraft.server.dialog.NoticeDialog;
 import net.minecraft.server.dialog.action.StaticAction;
 import net.minecraft.server.network.EventLoopGroupHolder;
 import net.minecraft.util.Crypt;
@@ -78,7 +78,7 @@ final class LoginProbe implements ClientLoginPacketListener, AutoCloseable {
   volatile GameProfile profile;
   volatile boolean ready;
   volatile Component rejection;
-  volatile Identifier checkAction;
+  volatile Identifier cancelAction;
   volatile ClientboundTransferPacket transfer;
   volatile boolean methodCleared;
   volatile byte[] issuedTicket;
@@ -277,6 +277,10 @@ final class LoginProbe implements ClientLoginPacketListener, AutoCloseable {
     connection.setupOutboundProtocol(ConfigurationProtocols.SERVERBOUND);
   }
 
+  void replyToMethodCookie() {
+    connection.send(new ServerboundCookieResponsePacket(LoginObservations.METHOD, null));
+  }
+
   void helloAgain() {
     connection.send(new ServerboundHelloPacket("UnexpectedProbe", UUID.randomUUID()));
   }
@@ -285,14 +289,10 @@ final class LoginProbe implements ClientLoginPacketListener, AutoCloseable {
     connection.send(ServerboundFinishConfigurationPacket.INSTANCE);
   }
 
-  void checkAuthorization() {
-    connection.send(new ServerboundCustomClickActionPacket(checkAction, Optional.empty()));
-  }
-
   void invalidAuthorizationAction(boolean withPayload) {
     connection.send(
         new ServerboundCustomClickActionPacket(
-            withPayload ? checkAction : Identifier.fromNamespaceAndPath("floodauth", "unknown"),
+            withPayload ? cancelAction : Identifier.fromNamespaceAndPath("floodauth", "check_auth"),
             withPayload ? Optional.of(new net.minecraft.nbt.CompoundTag()) : Optional.empty()));
   }
 
@@ -342,9 +342,9 @@ final class LoginProbe implements ClientLoginPacketListener, AutoCloseable {
                   case ClientboundPingPacket packet ->
                       connection.send(new ServerboundPongPacket(packet.getId()));
                   case ClientboundShowDialogPacket packet -> {
-                    var dialog = (ConfirmationDialog) packet.dialog().value();
-                    var action = (StaticAction) dialog.yesButton().action().orElseThrow();
-                    checkAction = ((ClickEvent.Custom) action.value()).id();
+                    var dialog = (NoticeDialog) packet.dialog().value();
+                    var action = (StaticAction) dialog.action().action().orElseThrow();
+                    cancelAction = ((ClickEvent.Custom) action.value()).id();
                   }
                   case ClientboundStoreCookiePacket packet -> {
                     if (packet.key().equals(LoginObservations.METHOD)) {

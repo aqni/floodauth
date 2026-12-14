@@ -20,7 +20,6 @@
 		"fabricloader": ">=0.20.1",
 		"minecraft": "~26.3",
 		"java": ">=25",
-		"fabric-networking-api-v1": ">=6.4.2",
 		"floodgate": "*"
 	}
 }

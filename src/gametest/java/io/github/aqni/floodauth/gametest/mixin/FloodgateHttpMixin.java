@@ -12,8 +12,7 @@ abstract class FloodgateHttpMixin {
   @ModifyVariable(method = "request", at = @At("HEAD"), argsOnly = true)
   private String floodauth$localResponse(String url) {
     String local = System.getProperty("floodauth.test.linkUrl");
-    return local != null && url.matches("https://api\\.geysermc\\.org/v2/link/bedrock/(42|5[0-7])")
-        ? local
-        : url;
+    String prefix = "https://api.geysermc.org/v2/link/bedrock/";
+    return local != null && url.startsWith(prefix) ? local + url.substring(prefix.length()) : url;
   }
 }

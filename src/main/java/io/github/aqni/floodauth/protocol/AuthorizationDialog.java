@@ -9,30 +9,16 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.dialog.ActionButton;
 import net.minecraft.server.dialog.CommonButtonData;
 import net.minecraft.server.dialog.CommonDialogData;
-import net.minecraft.server.dialog.ConfirmationDialog;
 import net.minecraft.server.dialog.DialogAction;
+import net.minecraft.server.dialog.NoticeDialog;
 import net.minecraft.server.dialog.action.StaticAction;
 import net.minecraft.server.dialog.body.PlainMessage;
 
 /** Builds authentication dialogs without sending packets or changing session state. */
 final class AuthorizationDialog {
-  static final String INSTRUCTIONS = "Enter the code online, then continue.";
-
-  static String status(XboxAuthorization.Pending reason) {
-    return switch (reason) {
-      case COOLDOWN -> "Try again in a moment.";
-      case RETRY -> "Service unavailable. Try again later.";
-      case WAITING -> "Finish signing in, then try again.";
-    };
-  }
-
   private AuthorizationDialog() {}
 
-  static ConfirmationDialog create(
-      XboxAuthorization.Prompt prompt,
-      String status,
-      Identifier checkAction,
-      Identifier cancelAction) {
+  static NoticeDialog create(XboxAuthorization.Prompt prompt, Identifier cancelAction) {
     var message =
         Component.empty()
             .append(
@@ -49,7 +35,7 @@ final class AuthorizationDialog {
                             .withUnderlined(true)
                             .withColor(0x55FFFF)
                             .withClickEvent(new ClickEvent.OpenUrl(prompt.verificationUri()))))
-            .append("\n\n" + status);
+            .append("\n\nEnter the code online. You will join automatically after signing in.");
     var common =
         new CommonDialogData(
             Component.literal("Sign in with Xbox"),
@@ -60,18 +46,10 @@ final class AuthorizationDialog {
             DialogAction.NONE,
             List.of(new PlainMessage(message, PlainMessage.DEFAULT_WIDTH)),
             List.of());
-    return new ConfirmationDialog(
-        common,
-        button(
-            "Continue",
-            Optional.of(Component.literal("Verify your Xbox ID and gamertag.")),
-            checkAction),
-        button("Cancel", Optional.empty(), cancelAction));
-  }
-
-  private static ActionButton button(String label, Optional<Component> tooltip, Identifier id) {
-    return new ActionButton(
-        new CommonButtonData(Component.literal(label), tooltip, 100),
-        Optional.of(new StaticAction(new ClickEvent.Custom(id, Optional.empty()))));
+    var cancel =
+        new ActionButton(
+            new CommonButtonData(Component.literal("Cancel"), Optional.empty(), 100),
+            Optional.of(new StaticAction(new ClickEvent.Custom(cancelAction, Optional.empty()))));
+    return new NoticeDialog(common, cancel);
   }
 }

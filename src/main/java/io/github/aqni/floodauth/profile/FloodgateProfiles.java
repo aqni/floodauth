@@ -2,11 +2,17 @@ package io.github.aqni.floodauth.profile;
 
 import static io.github.aqni.floodauth.FloodAuthMod.LOGGER;
 
+import com.google.common.base.Ticker;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.mojang.authlib.GameProfile;
 import io.github.aqni.floodauth.auth.Xuid;
 import io.github.aqni.floodauth.mixin.FloodgateAccess;
 import io.github.aqni.floodauth.mixin.FloodgateModAccess;
-import net.minecraft.server.players.ProfileResolver;
+import java.time.Duration;
+import java.util.concurrent.ExecutionException;
+import net.minecraft.server.MinecraftServer;
 import org.geysermc.floodgate.api.FloodgateApi;
 import org.geysermc.floodgate.core.addon.data.HandshakeDataImpl;
 import org.geysermc.floodgate.core.util.Constants;
@@ -14,11 +20,45 @@ import org.geysermc.floodgate.core.util.LanguageManager;
 import org.geysermc.floodgate.mod.FloodgateMod;
 import org.geysermc.floodgate.util.BedrockData;
 
-/** Blocking identity and property resolution without Floodgate player registration. */
+/** Cached Xbox identities and properties for one Minecraft server. */
 public final class FloodgateProfiles {
-  private FloodgateProfiles() {}
+  private record Key(String gamertag, Xuid xuid) {}
 
-  public static ProfileResolution resolve(String gamertag, Xuid xuid, ProfileResolver resolver) {
+  private final MinecraftServer server;
+  private final Cache<Key, ProfileResolution> cache;
+
+  public FloodgateProfiles(MinecraftServer server) {
+    this(server, Ticker.systemTicker());
+  }
+
+  FloodgateProfiles(MinecraftServer server, Ticker ticker) {
+    this.server = server;
+    this.cache =
+        CacheBuilder.newBuilder()
+            .expireAfterAccess(Duration.ofMinutes(10))
+            .maximumSize(256)
+            .ticker(ticker)
+            .build();
+  }
+
+  public static FloodgateProfiles of(MinecraftServer server) {
+    return ((Owner) server).floodauth$profiles();
+  }
+
+  public ProfileResolution get(String gamertag, Xuid xuid) {
+    var key = new Key(gamertag, xuid);
+    try {
+      var result = cache.get(key, () -> resolve(gamertag, xuid));
+      // A player may link their account and retry immediately after rejection.
+      if (result instanceof ProfileResolution.Rejected) cache.asMap().remove(key, result);
+      return result;
+    } catch (ExecutionException error) {
+      throw new UncheckedExecutionException(error.getCause());
+    }
+  }
+
+  private ProfileResolution resolve(String gamertag, Xuid xuid) {
+    LOGGER.debug("Resolving Xbox profile: xuid={}", xuid);
     var api = FloodgateApi.getInstance();
     var config = ((FloodgateAccess) api).config();
 
@@ -39,7 +79,7 @@ public final class FloodgateProfiles {
     if (linked != null) {
       var profile = new GameProfile(linked.getJavaUniqueId(), linked.getJavaUsername());
       return new ProfileResolution.Resolved(
-          profile.id().version() == 4 ? linkedProfile(profile, resolver) : profile);
+          profile.id().version() == 4 ? linkedProfile(profile) : profile);
     }
     if (config.getPlayerLink().isRequireLink()) {
       return linkRequired();
@@ -69,9 +109,9 @@ public final class FloodgateProfiles {
   /**
    * Vanilla owns the secure property lookup and cache; failures retain Floodgate's base identity.
    */
-  private static GameProfile linkedProfile(GameProfile profile, ProfileResolver resolver) {
+  private GameProfile linkedProfile(GameProfile profile) {
     try {
-      return resolver.fetchById(profile.id()).orElse(profile);
+      return server.services().profileResolver().fetchById(profile.id()).orElse(profile);
     } catch (RuntimeException error) {
       LOGGER.warn(
           "Linked profile properties unavailable: id={}, exception={}, fallback=true",
@@ -79,5 +119,9 @@ public final class FloodgateProfiles {
           error.getClass().getName());
       return profile;
     }
+  }
+
+  public interface Owner {
+    FloodgateProfiles floodauth$profiles();
   }
 }
